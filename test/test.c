@@ -18420,6 +18420,101 @@ void test_OpenCloseAndWait(void)
 }
 
 static void
+_closeLibWhileMsgCBRunningMsgCB(natsConnection *nc, natsSubscription *sub, natsMsg *msg, void *closure)
+{
+    struct threadArg    *arg      = (struct threadArg*) closure;
+    natsLib             *lib      = nats_lib();
+    bool                shutdown  = false;
+    bool                collected = false;
+    int                 i;
+
+    natsMutex_Lock(arg->m);
+    arg->msgReceived = true;
+    natsCondition_Signal(arg->c);
+    natsMutex_Unlock(arg->m);
+
+    // Wait for the main thread to be in nats_CloseAndWait(), which tells
+    // the garbage collector to stop.
+    for (i=0; !shutdown && (i<2000); i++)
+    {
+        natsMutex_Lock(lib->gc.lock);
+        shutdown = lib->gc.shutdown;
+        natsMutex_Unlock(lib->gc.lock);
+        if (!shutdown)
+            nats_Sleep(1);
+    }
+    // Give the garbage collector thread a chance to exit.
+    nats_Sleep(100);
+
+    natsMsg_Destroy(msg);
+
+    // The message must have been freed. If it was added to the garbage
+    // collector's list, it would never be freed since the thread is gone.
+    natsMutex_Lock(lib->gc.lock);
+    collected = (lib->gc.head != NULL);
+    natsMutex_Unlock(lib->gc.lock);
+
+    natsMutex_Lock(arg->m);
+    arg->status = ((shutdown && !collected) ? NATS_OK : NATS_ERR);
+    natsMutex_Unlock(arg->m);
+}
+
+void test_CloseLibWhileMsgCBRunning(void)
+{
+    natsStatus          s;
+    natsConnection      *nc       = NULL;
+    natsSubscription    *sub      = NULL;
+    natsPid             serverPid = NATS_INVALID_PID;
+    struct threadArg    arg;
+
+    s = _createDefaultThreadArgsForCbTests(&arg);
+    if (s != NATS_OK)
+        FAIL("Unable to setup test");
+
+    arg.status = NATS_ERR;
+
+    serverPid = _startServer("nats://127.0.0.1:4222", NULL, true);
+    CHECK_SERVER_STARTED(serverPid);
+
+    test("Connect, subscribe and publish: ");
+    s = natsConnection_ConnectTo(&nc, NATS_DEFAULT_URL);
+    IFOK(s, natsConnection_Subscribe(&sub, nc, "foo", _closeLibWhileMsgCBRunningMsgCB, (void*) &arg));
+    IFOK(s, natsConnection_PublishString(nc, "foo", "hello"));
+    IFOK(s, natsConnection_Flush(nc));
+    testCond(s == NATS_OK);
+
+    test("Message callback is running: ");
+    natsMutex_Lock(arg.m);
+    while ((s != NATS_TIMEOUT) && !arg.msgReceived)
+        s = natsCondition_TimedWait(arg.c, arg.m, 2000);
+    natsMutex_Unlock(arg.m);
+    testCond(s == NATS_OK);
+
+    // The message callback is still running. The message and the control
+    // messages of the subscription are destroyed after the library has
+    // started to shut down. Valgrind or the sanitizer will also report a
+    // leak if they are not freed.
+    test("Close library while callback is running: ");
+    natsSubscription_Destroy(sub);
+    natsConnection_Destroy(nc);
+    s = nats_CloseAndWait(0);
+    testCond(s == NATS_OK);
+
+    test("Message destroyed after shutdown was freed: ");
+    natsMutex_Lock(arg.m);
+    s = arg.status;
+    natsMutex_Unlock(arg.m);
+    testCond(s == NATS_OK);
+
+    // Re-open to match the close at the end of the main().
+    nats_Open(-1);
+
+    _destroyDefaultThreadArgs(&arg);
+
+    _stopServer(serverPid);
+}
+
+static void
 _testGetLastErrInThread(void *arg)
 {
     natsStatus  getLastErrSts;

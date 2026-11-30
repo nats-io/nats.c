@@ -1,4 +1,4 @@
-// Copyright 2015-2024 The NATS Authors
+// Copyright 2015-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -105,6 +105,14 @@ natsGC_collect(natsGCItem *item)
     gc = &(nats_lib()->gc);
 
     natsMutex_Lock(gc->lock);
+
+    // Objects added to the GC after its shutdown will never be freed.
+    // Return false instead so the caller frees the object.
+    if (gc->shutdown)
+    {
+        natsMutex_Unlock(gc->lock);
+        return false;
+    }
 
     // We will signal only if the GC is in the condition wait.
     signal = gc->inWait;

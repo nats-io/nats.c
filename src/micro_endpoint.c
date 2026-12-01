@@ -14,6 +14,7 @@
 #include <ctype.h>
 
 #include "microp.h"
+#include "conn.h"
 #include "util.h"
 
 static void _handle_request(natsConnection *nc, natsSubscription *sub, natsMsg *msg, void *closure);
@@ -58,6 +59,11 @@ micro_start_endpoint(microEndpoint *ep)
     micro_reset_endpoint_stats(ep);
 
     const char *queueGroup = micro_queue_group_for_endpoint(ep);
+
+    // Hold the connection lock until the completion handler is set
+    // so the subscription can't be closed and leak the endpoint.
+    natsConn_Lock(ep->m->nc);
+
     if (ep->is_monitoring_endpoint || (queueGroup == NULL))
         s = natsConnection_Subscribe(&sub, ep->m->nc, ep->subject, _handle_request, ep);
     else
@@ -72,12 +78,16 @@ micro_start_endpoint(microEndpoint *ep)
         ep->sub = sub;
         micro_unlock_endpoint(ep);
 
-        natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
+        s = natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
+        if (s != NATS_OK)
+            micro_release_endpoint(ep);
     }
     else
     {
         natsSubscription_Destroy(sub); // likely always a no-op.
     }
+
+    natsConn_Unlock(ep->m->nc);
 
     return micro_ErrorFromStatus(s);
 }
@@ -385,4 +395,3 @@ bool micro_match_endpoint_subject(const char *ep_subject, const char *actual_sub
         }
     }
 }
-

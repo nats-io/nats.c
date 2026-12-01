@@ -18419,6 +18419,40 @@ void test_OpenCloseAndWait(void)
     _stopServer(pid);
 }
 
+static bool _gcTestItemFreed = false;
+
+static void
+_gcTestItemFree(void *object)
+{
+    _gcTestItemFreed = true;
+}
+
+void test_CloseLibFreesGCItemsAfterGCThreadEnds(void)
+{
+    natsGCItem item;
+
+    memset(&item, 0, sizeof(item));
+    item.freeCb = _gcTestItemFree;
+    _gcTestItemFreed = false;
+
+    // Hold a reference so that the library is not freed when it is closed,
+    // as a thread that the library does not join would.
+    natsLib_Retain();
+
+    // Without waiting, this still joins the garbage collector thread.
+    nats_Close();
+
+    test("Object given to the GC after its thread ended is freed: ");
+    if (!natsGC_collect(&item))
+        _gcTestItemFree((void*) &item);
+    // Releasing the last reference frees the library.
+    natsLib_Release();
+    testCond(_gcTestItemFreed);
+
+    // Re-open to match the close at the end of the main().
+    nats_Open(-1);
+}
+
 static void
 _closeLibWhileMsgCBRunningMsgCB(natsConnection *nc, natsSubscription *sub, natsMsg *msg, void *closure)
 {

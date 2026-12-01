@@ -18,6 +18,14 @@ void
 nats_freeGC(natsLib *lib)
 {
     natsGCList *gc = &(lib->gc);
+    natsGCItem *item;
+
+    while ((item = gc->head) != NULL)
+    {
+        gc->head = item->next;
+        item->next = NULL;
+        (*(item->freeCb))((void*) item);
+    }
 
     natsThread_Destroy(gc->thread);
     natsCondition_Destroy(gc->cond);

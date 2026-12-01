@@ -58,36 +58,31 @@ micro_start_endpoint(microEndpoint *ep)
 
     micro_reset_endpoint_stats(ep);
 
-    const char *queueGroup = micro_queue_group_for_endpoint(ep);
+    const char *queueGroup = ep->is_monitoring_endpoint ? NULL : micro_queue_group_for_endpoint(ep);
+    natsConnection *nc = ep->m->nc;
 
     // Hold the connection lock until the completion handler is set
     // so the subscription can't be closed and leak the endpoint.
-    natsConn_Lock(ep->m->nc);
+    natsConn_Lock(nc);
 
-    if (ep->is_monitoring_endpoint || (queueGroup == NULL))
-        s = natsConnection_Subscribe(&sub, ep->m->nc, ep->subject, _handle_request, ep);
-    else
-        s = natsConnection_QueueSubscribe(&sub, ep->m->nc, ep->subject, queueGroup, _handle_request, ep);
-
+    s = natsConn_subscribeImpl(&sub, nc, false, ep->subject, queueGroup, 0, _handle_request, ep, false, NULL);
     if (s == NATS_OK)
     {
-        // extra retain for the subscription since we'll need to hold it until
-        // on_complete.
-        micro_lock_endpoint(ep);
-        ep->refs++;
-        ep->sub = sub;
-        micro_unlock_endpoint(ep);
-
         s = natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
-        if (s != NATS_OK)
-            micro_release_endpoint(ep);
-    }
-    else
-    {
-        natsSubscription_Destroy(sub); // likely always a no-op.
+
+        // On error, the caller frees the endpoint, which also destroys the
+        // subscription.
+        micro_lock_endpoint(ep);
+        ep->sub = sub;
+        // The subscription holds a reference until on_complete. Retaining after
+        // the handler is set is safe: it can't run while we hold the
+        // connection lock.
+        if (s == NATS_OK)
+            ep->refs++;
+        micro_unlock_endpoint(ep);
     }
 
-    natsConn_Unlock(ep->m->nc);
+    natsConn_Unlock(nc);
 
     return micro_ErrorFromStatus(s);
 }

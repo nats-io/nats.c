@@ -98,9 +98,16 @@ micro_stop_endpoint(microEndpoint *ep)
         return NULL;
 
     // When the drain is complete, the callback will free ep. We may get an
-    // NATS_INVALID_SUBSCRIPTION if the subscription is already closed.
+    // NATS_INVALID_SUBSCRIPTION if the subscription is already closed, or
+    // NATS_CONNECTION_CLOSED if the connection is closed, in which case the
+    // subscription has been closed too, and ep will be freed when it completes.
     s = natsSubscription_Drain(sub);
-    if ((s != NATS_OK) && (s != NATS_INVALID_SUBSCRIPTION))
+    if ((s == NATS_INVALID_SUBSCRIPTION) || (s == NATS_CONNECTION_CLOSED))
+    {
+        nats_clearLastError();
+        s = NATS_OK;
+    }
+    if (s != NATS_OK)
         return microError_Wrapf(micro_ErrorFromStatus(s), "failed to drain subscription");
 
     return NULL;

@@ -133,6 +133,7 @@ _new_endpoint(microEndpoint **new_ep, microService *m, microGroup *g, microEndpo
         return err;
     }
 
+    ep->refs = 1;
     ep->subject = fullSubject; // already malloced, will be freed in micro_free_endpoint
     ep->group = g;
     *new_ep = ep;
@@ -238,7 +239,7 @@ micro_add_endpoint(microEndpoint **new_ep, microService *m, microGroup *g, micro
                     // Unwind, remove the endpoint from the list.
                     m->first_ep = ep->next;
                     m->numEndpoints--;
-                    micro_free_endpoint(ep);
+                    micro_release_endpoint(ep);
                 }
             }
         }

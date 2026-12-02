@@ -65,18 +65,13 @@ micro_start_endpoint(microEndpoint *ep)
 
     if (s == NATS_OK)
     {
-        // extra retain for the subscription since we'll need to hold it until
-        // on_complete.
         micro_lock_endpoint(ep);
-        ep->refs++;
         ep->sub = sub;
         micro_unlock_endpoint(ep);
 
-        natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
-    }
-    else
-    {
-        natsSubscription_Destroy(sub); // likely always a no-op.
+        // If this fails, the release/destroy of the endpoint will take care of
+        // destroying the subscription.
+        s = natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
     }
 
     return micro_ErrorFromStatus(s);
@@ -385,4 +380,3 @@ bool micro_match_endpoint_subject(const char *ep_subject, const char *actual_sub
         }
     }
 }
-

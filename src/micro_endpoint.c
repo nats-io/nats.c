@@ -14,7 +14,6 @@
 #include <ctype.h>
 
 #include "microp.h"
-#include "conn.h"
 #include "util.h"
 
 static void _handle_request(natsConnection *nc, natsSubscription *sub, natsMsg *msg, void *closure);
@@ -58,31 +57,22 @@ micro_start_endpoint(microEndpoint *ep)
 
     micro_reset_endpoint_stats(ep);
 
-    const char *queueGroup = ep->is_monitoring_endpoint ? NULL : micro_queue_group_for_endpoint(ep);
-    natsConnection *nc = ep->m->nc;
+    const char *queueGroup = micro_queue_group_for_endpoint(ep);
+    if (ep->is_monitoring_endpoint || (queueGroup == NULL))
+        s = natsConnection_Subscribe(&sub, ep->m->nc, ep->subject, _handle_request, ep);
+    else
+        s = natsConnection_QueueSubscribe(&sub, ep->m->nc, ep->subject, queueGroup, _handle_request, ep);
 
-    // Hold the connection lock until the completion handler is set
-    // so the subscription can't be closed and leak the endpoint.
-    natsConn_Lock(nc);
-
-    s = natsConn_subscribeImpl(&sub, nc, false, ep->subject, queueGroup, 0, _handle_request, ep, false, NULL);
     if (s == NATS_OK)
     {
-        s = natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
-
-        // On error, the caller frees the endpoint, which also destroys the
-        // subscription.
         micro_lock_endpoint(ep);
         ep->sub = sub;
-        // The subscription holds a reference until on_complete. Retaining after
-        // the handler is set is safe: it can't run while we hold the
-        // connection lock.
-        if (s == NATS_OK)
-            ep->refs++;
         micro_unlock_endpoint(ep);
-    }
 
-    natsConn_Unlock(nc);
+        // If this fails, the release/destroy of the endpoint will take care of
+        // destroying the subscription.
+        s = natsSubscription_SetOnCompleteCB(sub, micro_release_endpoint_when_unsubscribed, ep);
+    }
 
     return micro_ErrorFromStatus(s);
 }

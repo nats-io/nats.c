@@ -1697,6 +1697,25 @@ natsOptions_SetNKeyFromSeed(natsOptions *opts,
 }
 
 natsStatus
+natsOptions_SetNKeyFromSeedFile(natsOptions *opts, const char *seedFile)
+{
+    natsStatus  s       = NATS_OK;
+    char        *pubKey = NULL;
+
+    if (opts == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    // Read the seed outside of the options lock.
+    if (!nats_IsStringEmpty(seedFile))
+        s = natsConn_seedFilePublicKey(seedFile, &pubKey);
+    IFOK(s, natsOptions_SetNKeyFromSeed(opts, pubKey, seedFile));
+
+    NATS_FREE(pubKey);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
 natsOptions_SetWriteDeadline(natsOptions *opts, int64_t deadline)
 {
     LOCK_AND_CHECK_OPTIONS(opts, (deadline < 0));

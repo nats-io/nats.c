@@ -163,6 +163,8 @@ The variable `NATS_BUILD_TLS_USE_OPENSSL_1_1_API` and code for older OpenSSL ver
 
 Since the NATS C client dynamically links to the OpenSSL library, you need to make sure that you are then running your application against an OpenSSL 1.1+/3.0+ library.
 
+Post-quantum NKeys (ML-DSA) also come from OpenSSL and need OpenSSL 3.5 or later. They are built in when TLS is on and CMake finds OpenSSL 3.5 or later, and left out otherwise. At run time, the OpenSSL in use must also be 3.5 or later. Without that support, setting or signing with a post-quantum seed, including during a connect, fails with `NATS_ILLEGAL_STATE`. Ed25519 NKeys are not affected.
+
 ### Link statically
 
 If you want to link to the static OpenSSL library, you need to delete the `CMakeCache.txt` and regenerate it with the additional option:
@@ -213,6 +215,8 @@ cmake .. -DNATS_BUILD_STREAMING=OFF
 When using the new NATS 2.0 security features, the library needs to sign some "nonce" sent by the server during a connect or reconnect.
 We use [Ed25519](https://ed25519.cr.yp.to/) public-key signature. The library comes with some code to perform the signature.
 In most case, it will be fine, but if performance is an issue (especially if you plan to use the `natsConnection_Sign()` function a lot), you will have the option to build with the [Libsodium](https://github.com/jedisct1/libsodium) library.
+
+Libsodium is used for Ed25519 only. Post-quantum (ML-DSA) signatures always come from OpenSSL (see [TLS Support](#tls-support)).
 
 Follow instructions on how to install the libsodium library [here](https://download.libsodium.org/doc/).
 
@@ -892,6 +896,8 @@ if (s == NATS_OK)
 
 With this option, the library will load the user JWT and NKey seed from a single file. Note that the library wipes the buffers used to read the files.
 
+The seed may also be a post-quantum (ML-DSA) seed, which starts with `SUPQ`. Post-quantum NKeys need nats-server 2.15.4 or later, and OpenSSL 3.5 or later (see [TLS Support](#tls-support)). With an older server, the connect fails with an authorization or maximum control line error, and the error text points to the missing post-quantum support.
+
 If you prefer to store the JWT and seed in two distinct files, use this form instead:
 
 ```c
@@ -930,6 +936,14 @@ $ more seed.nk
 SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY
 ```
 
+A post-quantum public key is thousands of characters long, so you may prefer to give only the seed file and let the library derive the public key from the seed:
+
+```c
+s = natsOptions_SetNKeyFromSeedFile(opts, "seed.nk");
+if (s == NATS_OK)
+    s = natsConnection_Connect(&nc, opts);
+```
+
 Finally, it is possible to specify the public NKey and the signature callback. The public key will be sent to the server and the provided callback is responsible for signing the server's nonce. When the server receives the signed nonce, it can check that it was signed poperly using the provided public key.
 
 ```c
@@ -961,7 +975,9 @@ mySignatureCb(
 }
 ```
 
-You can sign any content and get the signature in return. The connection must have been created with the `natsOptions_SetUserCredentialsFromFiles()` option for that to work.
+For a post-quantum seed, `nats_Sign()` signs the nonce under the context the server expects (`NATS client auth nonce v1`), so the callback above works for both kinds of keys. A callback that uses another crypto library must do the same for ML-DSA keys.
+
+You can sign any content and get the signature in return. The connection must have been created with the `natsOptions_SetUserCredentialsFromFiles()` option (or another option that gives the library the seed) for that to work.
 ```c
     s = natsOptions_Create(&opts);
     if (s == NATS_OK)
@@ -972,14 +988,19 @@ You can sign any content and get the signature in return. The connection must ha
     // Sign some arbitrary content
     const unsigned char *content   = (const unsigned char*) "hello";
     int                 contentLen = 5;
-    unsigned char       sig[64];
+    unsigned char       *sig       = NULL;
+    int                 sigLen     = 0;
 
-    s = natsConnection_Sign(nc, content, contentLen, sig);
+    // No context: pass NULL and 0. A context can only be used with post-quantum keys.
+    s = natsConnection_SignWithContext(nc, NULL, 0, content, contentLen, &sig, &sigLen);
     if (s == NATS_OK)
     {
         // Do something with signature...
+        free(sig);
     }
 ```
+
+`natsConnection_SignWithContext()` allocates the signature, whose length depends on the key: 64 bytes for Ed25519, and 2420 to 4627 bytes for ML-DSA. The older `natsConnection_Sign()` writes into a 64-byte array and so works only with Ed25519 keys.
 
 ## Advanced Usage
 

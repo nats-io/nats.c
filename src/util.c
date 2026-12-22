@@ -189,35 +189,32 @@ nats_ParseInt64(const char *d, int dLen)
     return n;
 }
 
+// Copies the len bytes at ptr without the whitespace around them.
+static natsStatus
+_dupTrimmed(char **res, const char *ptr, int len)
+{
+    while ((len > 0) && isspace((unsigned char) *ptr))
+    {
+        ptr++;
+        len--;
+    }
+    while ((len > 0) && isspace((unsigned char) ptr[len-1]))
+        len--;
+
+    *res = NATS_MALLOC(len + 1);
+    if (*res == NULL)
+        return nats_setDefaultError(NATS_NO_MEMORY);
+
+    memcpy(*res, ptr, (size_t) len);
+    (*res)[len] = '\0';
+
+    return NATS_OK;
+}
+
 natsStatus
 nats_Trim(char **pres, const char *s)
 {
-    int     len    = 0;
-    char    *res   = NULL;
-    char    *ptr   = (char*) s;
-    char    *start = (char*) s;
-
-    while ((*ptr != '\0') && isspace((unsigned char) *ptr))
-        ptr++;
-
-    start = ptr;
-    ptr = (char*) (s + strlen(s) - 1);
-    while ((ptr != start) && isspace((unsigned char) *ptr))
-        ptr--;
-
-    // Compute len of trimmed string
-    len = (int) (ptr-start) + 1;
-
-    // Allocate for copy (add 1 for terminating 0)
-    res = NATS_MALLOC(len+1);
-    if (res == NULL)
-        return nats_setDefaultError(NATS_NO_MEMORY);
-
-    memcpy(res, start, (size_t) len);
-    res[len] = '\0';
-    *pres = res;
-
-    return NATS_OK;
+    return _dupTrimmed(pres, s, (int) strlen(s));
 }
 
 natsStatus
@@ -2233,12 +2230,7 @@ nats_GetJWTOrSeed(char **val, const char *content, int item)
                 // Is this the item we were looking for?
                 if (curItem == item)
                 {
-                    // Return a copy of the saved line
-                    *val = NATS_CALLOC(savedLen + 1, 1);
-                    if (*val == NULL)
-                        s = nats_setDefaultError(NATS_NO_MEMORY);
-                    else
-                        memcpy(*val, saved, savedLen);
+                    s = _dupTrimmed(val, saved, savedLen);
                     break;
                 }
                 else if (++curItem > 1)

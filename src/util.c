@@ -1738,6 +1738,7 @@ nats_Base32_DecodeString(const char *src, char *dst, int dstMax, int *dstLen)
         int  dLen = 8;
         int  j;
         int  needs;
+        int  unused = 0;
 
         for (j=0; j<8; )
         {
@@ -1750,7 +1751,7 @@ nats_Base32_DecodeString(const char *src, char *dst, int dstMax, int *dstLen)
                 break;
             }
 
-            in = (int) *ptr;
+            in = (int) (unsigned char) *ptr;
             ptr++;
             remaining--;
 
@@ -1762,15 +1763,20 @@ nats_Base32_DecodeString(const char *src, char *dst, int dstMax, int *dstLen)
             j++;
         }
 
+        // Only canonical: no dangling final group, no non-zero unused bits.
         needs = 0;
         switch (dLen)
         {
             case 8: needs = 5; break;
-            case 7: needs = 4; break;
-            case 5: needs = 3; break;
-            case 4: needs = 2; break;
-            case 2: needs = 1; break;
+            case 7: needs = 4; unused = dbuf[6] & 7; break;
+            case 5: needs = 3; unused = dbuf[4] & 1; break;
+            case 4: needs = 2; unused = dbuf[3] & 15; break;
+            case 2: needs = 1; unused = dbuf[1] & 3; break;
+            default:
+                return nats_setError(NATS_ERR, "base32: invalid length %d", srcLen);
         }
+        if (unused != 0)
+            return nats_setError(NATS_ERR, "base32: non-zero trailing bits at location %d", srcLen);
         if (n+needs > dstMax)
             return nats_setError(NATS_INSUFFICIENT_BUFFER, "based32: needs %d bytes, max is %d", n+needs, dstMax);
 

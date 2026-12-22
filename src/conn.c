@@ -4824,6 +4824,31 @@ _getJwtOrSeed(char **val, const char *fn, bool seed, int item)
     return NATS_UPDATE_ERR_STACK(s);
 }
 
+static natsStatus
+_loadSeed(userCreds *uc, char **encodedSeed)
+{
+    natsStatus s;
+
+    if (uc->jwtAndSeedContent != NULL)
+        s = nats_GetJWTOrSeed(encodedSeed, uc->jwtAndSeedContent, 1);
+    else if (uc->seedFile != NULL)
+        s = _getJwtOrSeed(encodedSeed, uc->seedFile, true, 0);
+    else
+        s = _getJwtOrSeed(encodedSeed, uc->userOrChainedFile, true, 1);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+static void
+_freeSeed(char *encodedSeed)
+{
+    if (encodedSeed == NULL)
+        return;
+
+    natsCrypto_Clear((void*) encodedSeed, (int) strlen(encodedSeed));
+    NATS_FREE(encodedSeed);
+}
+
 natsStatus
 natsConn_userCreds(char **userJWT, char **customErrTxt, void *closure)
 {
@@ -4838,77 +4863,61 @@ natsConn_userCreds(char **userJWT, char **customErrTxt, void *closure)
     return NATS_UPDATE_ERR_STACK(s);
 }
 
-static natsStatus
-_sign(userCreds *uc, const unsigned char *input, int inputLen, unsigned char *sig)
-{
-    natsStatus      s            = NATS_OK;
-    char            *encodedSeed = NULL;
-
-    if (uc->jwtAndSeedContent != NULL)
-        s = nats_GetJWTOrSeed(&encodedSeed, uc->jwtAndSeedContent, 1);
-    else if (uc->seedFile != NULL)
-        s = _getJwtOrSeed(&encodedSeed, uc->seedFile, true, 0);
-    else
-        s = _getJwtOrSeed(&encodedSeed, uc->userOrChainedFile, true, 1);
-
-    if (s == NATS_OK)
-        s = natsKeys_Sign((const char*) encodedSeed, input, inputLen, sig);
-
-    if (encodedSeed != NULL)
-    {
-        natsCrypto_Clear((void*) encodedSeed, (int) strlen(encodedSeed));
-        NATS_FREE(encodedSeed);
-    }
-    return NATS_UPDATE_ERR_STACK(s);
-}
-
 natsStatus
 natsConn_signatureHandler(char **customErrTxt, unsigned char **psig, int *sigLen, const char *nonce, void *closure)
 {
-    natsStatus      s    = NATS_OK;
-    userCreds       *uc  = (userCreds*) closure;
-    char            *sig = NULL;
+    natsStatus  s            = NATS_OK;
+    char        *encodedSeed = NULL;
+    int         len          = 0;
 
     *psig = NULL;
     if (sigLen != NULL)
         *sigLen = 0;
 
-    sig = NATS_MALLOC(NATS_CRYPTO_SIGN_BYTES);
-    if (sig == NULL)
-        return nats_setDefaultError(NATS_NO_MEMORY);
+    s = _loadSeed((userCreds*) closure, &encodedSeed);
+    IFOK(s, natsKeys_SignNonce(encodedSeed, nonce, psig, &len));
+    if ((s == NATS_OK) && (sigLen != NULL))
+        *sigLen = len;
 
-    s = _sign(uc, (const unsigned char*) nonce, 0, (unsigned char*) sig);
-    if (s == NATS_OK)
-    {
-        *psig = (unsigned char*) sig;
-        if (sigLen != NULL)
-            *sigLen = NATS_CRYPTO_SIGN_BYTES;
-    }
-    else
-    {
-        NATS_FREE(sig);
-    }
+    _freeSeed(encodedSeed);
+
     return NATS_UPDATE_ERR_STACK(s);
+}
+
+static natsStatus
+_getUserCreds(natsConnection *nc, userCreds **uc)
+{
+    natsConn_Lock(nc);
+    *uc = nc->opts->userCreds;
+    natsConn_Unlock(nc);
+
+    if (*uc == NULL)
+        return nats_setError(NATS_ERR, "%s", "unable to sign since no user credentials have been set");
+    return NATS_OK;
 }
 
 natsStatus
 natsConnection_Sign(natsConnection *nc, const unsigned char *payload, int payloadLen, unsigned char sig[64])
 {
-    natsStatus  s   = NATS_OK;
-    userCreds   *uc = NULL;
+    natsStatus  s            = NATS_OK;
+    userCreds   *uc          = NULL;
+    char        *encodedSeed = NULL;
+    int         sigLen       = 0;
 
     if ((nc == NULL) || (payloadLen < 0) || (sig == NULL))
         return nats_setDefaultError(NATS_INVALID_ARG);
 
-    natsConn_Lock(nc);
-    // We can't sign if that is not set...
-    uc = nc->opts->userCreds;
-    if (uc == NULL)
-        s = nats_setError(NATS_ERR, "%s", "unable to sign since no user credentials have been set");
-    else
-        s = _sign(uc, payload, payloadLen, sig);
-    natsConn_Unlock(nc);
+    // A length of 0 has always meant a NUL-terminated payload.
+    if ((payload != NULL) && (payloadLen == 0))
+        payloadLen = (int) strlen((const char*) payload);
 
+    s = _getUserCreds(nc, &uc);
+    IFOK(s, _loadSeed(uc, &encodedSeed));
+    IFOK(s, natsKeys_Sign(encodedSeed, NULL, 0, payload, payloadLen, sig, 64, &sigLen));
+    if (s == NATS_INSUFFICIENT_BUFFER)
+        s = nats_setError(s, "a %d-byte signature does not fit in 64 bytes", sigLen);
+
+    _freeSeed(encodedSeed);
     return NATS_UPDATE_ERR_STACK(s);
 }
 

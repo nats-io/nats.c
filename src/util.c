@@ -100,6 +100,7 @@ return NATS_UPDATE_ERR_STACK(s);
 #define ASCII_0 (48)
 #define ASCII_9 (57)
 
+static const char *base32Encode = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 static char base32DecodeMap[256];
 
 static const char *base64EncodeURL= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -1710,15 +1711,14 @@ nats_EncodeTimeUTC(char *buf, size_t bufLen, int64_t timeUTC)
 void
 nats_Base32_Init(void)
 {
-    const char  *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    int         alphaLen  = (int) strlen(alphabet);
+    int         alphaLen  = (int) strlen(base32Encode);
     int         i;
 
     for (i=0; i<(int)sizeof(base32DecodeMap); i++)
         base32DecodeMap[i] = '\xFF';
 
     for (i=0; i<alphaLen; i++)
-        base32DecodeMap[(int)alphabet[i]] = (char) i;
+        base32DecodeMap[(int)base32Encode[i]] = (char) i;
 }
 
 natsStatus
@@ -1799,6 +1799,40 @@ nats_Base32_DecodeString(const char *src, char *dst, int dstMax, int *dstLen)
 
     *dstLen = n;
 
+    return NATS_OK;
+}
+
+natsStatus
+nats_Base32_EncodeString(const unsigned char *src, int srcLen, char **pDest)
+{
+    char        *dst  = NULL;
+    uint32_t    buf   = 0;
+    int         bits  = 0;
+    int         n     = 0;
+    int         i;
+
+    *pDest = NULL;
+
+    dst = NATS_MALLOC((srcLen * 8 + 4) / 5 + 1);
+    if (dst == NULL)
+        return nats_setDefaultError(NATS_NO_MEMORY);
+
+    // No padding; the unused bits of the last character are zero.
+    for (i=0; i<srcLen; i++)
+    {
+        buf   = (buf << 8) | src[i];
+        bits += 8;
+        while (bits >= 5)
+        {
+            bits -= 5;
+            dst[n++] = base32Encode[(buf >> bits) & 0x1F];
+        }
+    }
+    if (bits > 0)
+        dst[n++] = base32Encode[(buf << (5 - bits)) & 0x1F];
+    dst[n] = '\0';
+
+    *pDest = dst;
     return NATS_OK;
 }
 

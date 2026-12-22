@@ -5067,7 +5067,20 @@ void test_natsBase32Decode(void)
     const char      *src       = "KRUGS4ZANFZSA5DIMUQHEZLTOVWHIIDPMYQGCIDCMFZWKMZSEBSGKY3PMRUW4ZY";
     const char      *expected  = "This is the result of a base32 decoding";
     char            dst[256];
+    char            *enc   = NULL;
     int             dstLen = 0;
+    int             i;
+    // RFC 4648 section 10 without padding, plus `src`.
+    const char      *vectors[][2] = {
+        { "", "" },
+        { "f", "MY" },
+        { "fo", "MZXQ" },
+        { "foo", "MZXW6" },
+        { "foob", "MZXW6YQ" },
+        { "fooba", "MZXW6YTB" },
+        { "foobar", "MZXW6YTBOI" },
+        { expected, src },
+    };
 
     test("Decode: ");
     s = nats_Base32_DecodeString((char*) src, dst, (int) sizeof(dst), &dstLen);
@@ -5107,6 +5120,19 @@ void test_natsBase32Decode(void)
     test("Zero trailing bits: ");
     s = nats_Base32_DecodeString((char*)"AE", dst, (int) sizeof(dst), &dstLen);
     testCond((s == NATS_OK) && (dstLen == 1) && (dst[0] == 1));
+
+    for (i=0; i<(int) (sizeof(vectors)/sizeof(vectors[0])); i++)
+    {
+        test("Encode and decode back: ");
+        s = nats_Base32_EncodeString((const unsigned char*) vectors[i][0], (int) strlen(vectors[i][0]), &enc);
+        IFOK(s, nats_Base32_DecodeString(enc, dst, (int) sizeof(dst), &dstLen));
+        testCond((s == NATS_OK)
+                    && (strcmp(enc, vectors[i][1]) == 0)
+                    && (dstLen == (int) strlen(vectors[i][0]))
+                    && (memcmp(dst, vectors[i][0], dstLen) == 0));
+        free(enc);
+        enc = NULL;
+    }
 }
 
 void test_natsBase64Encode(void)
@@ -6113,6 +6139,76 @@ void test_natsSign(void)
                                   (int) sizeof(NKEYS_CLIENT_NONCE_CONTEXT) - 1, msg, 7, sig, sigLen)
                 && !_pqSigVerifies(pqSeed, NULL, 0, msg, 7, sig, sigLen));
     free(sig);
+}
+
+void test_natsKeysPublicKey(void)
+{
+    natsStatus  s;
+    char        *pub = NULL;
+    int         i;
+    // Known-answer Ed25519 key pairs (the RFC 8032 test keys).
+    const char  *edVectors[][2] = {
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA", "UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAL" },
+        { "SAAEZTIITMUP7FW2TW3MGRXMCFHA6W4KGGPTLK5GETNIZ5XNJ64KN645MY", "AA6UAF6D5BBYSWUSW4FKOTI3P26JZGBMZ4XMJFUMYDGVL4JK6RTAZQQS" },
+    };
+    // Known-answer ML-DSA public keys, one per parameter set. Only the start
+    // and end of each public key are compared; the end holds the CRC.
+    struct
+    {
+        const char  *seed;
+        int         len;
+        const char  *head;
+        const char  *tail;
+
+    } pqVectors[] = {
+        { "SUPQ2AFUMQP4C7C5F3CIWQ4QWGIZQSPZ3QOMVLPKB6Y3QHPNVWUARMCTUQJBA", 2108,
+            "UPQ2BETK72ZFGPZDRLNS7ZC7BI6MMYWCQAZ4EQJM", "Y5NTE4V3FOHTKH7S57HGOBMA" },
+        { "SUPQ3ADGPIRH62SKMEZZAKTG2YZJH3TG3TUQUO4CWUQYH2CBKVKN43PLARU4M", 3132,
+            "UPQ3BTMJMLW2C3D6FESW7T3VOI2I47YQOAILOFCJ", "5COPLCCW75E7TAR3Q7KDC3SA" },
+        { "SUPQ5AEOEQZS3Q6NCVKSXCPGJH3IBV6FMEJV2NLQCIG7KOI6GRLBGSD43WUIC", 4156,
+            "UPQ5BK3OGFXQVOMHIAEIAREP2NB4F2FYBJEFHOEO", "UYDGNUPUGHQ3RC2EAU5I7OMQ" },
+    };
+
+    for (i=0; i<(int) (sizeof(edVectors)/sizeof(edVectors[0])); i++)
+    {
+        test("Ed25519 public key: ");
+        s = natsKeys_PublicKey(edVectors[i][0], &pub);
+        testCond((s == NATS_OK) && (pub != NULL) && (strcmp(pub, edVectors[i][1]) == 0));
+        free(pub);
+        pub = NULL;
+    }
+
+    test("Invalid seed: ");
+    s = natsKeys_PublicKey("SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VX", &pub);
+    testCond((s == NATS_ERR) && (pub == NULL)
+                && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_SEED) != NULL));
+    nats_clearLastError();
+
+    if (!natsCrypto_MLDSAAvailable())
+    {
+        test("Post-quantum public key needs PQ support: ");
+        s = natsKeys_PublicKey(pqVectors[0].seed, &pub);
+        testCond((s == NATS_ILLEGAL_STATE) && (pub == NULL)
+                    && (strstr(nats_GetLastError(NULL), NATS_CRYPTO_NO_PQ_SUPPORT_ERR) != NULL));
+        nats_clearLastError();
+        return;
+    }
+
+    for (i=0; i<(int) (sizeof(pqVectors)/sizeof(pqVectors[0])); i++)
+    {
+        int len, tl;
+
+        test("Post-quantum public key: ");
+        s = natsKeys_PublicKey(pqVectors[i].seed, &pub);
+        len = (pub == NULL ? 0 : (int) strlen(pub));
+        tl  = (int) strlen(pqVectors[i].tail);
+        testCond((s == NATS_OK)
+                    && (len == pqVectors[i].len)
+                    && (strncmp(pub, pqVectors[i].head, strlen(pqVectors[i].head)) == 0)
+                    && (strcmp(pub + len - tl, pqVectors[i].tail) == 0));
+        free(pub);
+        pub = NULL;
+    }
 }
 
 static void
@@ -21983,6 +22079,57 @@ void test_NKeyFromSeed(void)
     natsOptions_Destroy(opts);
 
     remove("seed.file");
+}
+
+void test_NKeyFromSeedFile(void)
+{
+    natsStatus      s;
+    natsOptions     *opts   = NULL;
+    char            fn[64];
+
+    s = natsOptions_Create(&opts);
+    if (s != NATS_OK)
+        FAIL("Failed to setup test");
+
+    test("Invalid arg: ");
+    s = natsOptions_SetNKeyFromSeedFile(NULL, "seed.file");
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Missing file: ");
+    s = natsOptions_SetNKeyFromSeedFile(opts, "no_such_seed_file");
+    testCond((s != NATS_OK) && (opts->nkey == NULL) && (opts->sigHandler == NULL));
+    nats_clearLastError();
+
+    test("Ed25519 seed: ");
+    _createConfFile(fn, (int) sizeof(fn), "SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY\n");
+    s = natsOptions_SetNKeyFromSeedFile(opts, fn);
+    testCond((s == NATS_OK)
+                && (opts->nkey != NULL)
+                && (strcmp(opts->nkey, "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4") == 0)
+                && (opts->sigHandler != NULL));
+    remove(fn);
+
+    test("Post-quantum seed: ");
+    _createConfFile(fn, (int) sizeof(fn), "SUPQ2AFUMQP4C7C5F3CIWQ4QWGIZQSPZ3QOMVLPKB6Y3QHPNVWUARMCTUQJBA\n");
+    s = natsOptions_SetNKeyFromSeedFile(opts, fn);
+    if (natsCrypto_MLDSAAvailable())
+    {
+        testCond((s == NATS_OK) && (opts->nkey != NULL));
+    }
+    else
+    {
+        testCond((s == NATS_ILLEGAL_STATE)
+                    && (strstr(nats_GetLastError(NULL), NATS_CRYPTO_NO_PQ_SUPPORT_ERR) != NULL));
+        nats_clearLastError();
+    }
+    remove(fn);
+
+    test("Clear: ");
+    s = natsOptions_SetNKeyFromSeedFile(opts, NULL);
+    testCond((s == NATS_OK) && (opts->nkey == NULL) && (opts->sigHandler == NULL));
+
+    natsOptions_Destroy(opts);
 }
 
 // Returns a zeroed signature of `*closure` bytes.

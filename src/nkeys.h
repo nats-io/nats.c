@@ -82,6 +82,11 @@ natsKeys_SignAlloc(const char *encodedSeed,
                    const unsigned char *input, int inputLen,
                    unsigned char **sig, int *sigLen);
 
+// Derives the public key string of a seed that can sign, into an allocated
+// string that the caller frees.
+natsStatus
+natsKeys_PublicKey(const char *encodedSeed, char **pubKey);
+
 // Signs a server nonce, into an allocated signature that the caller frees.
 // Post-quantum keys sign under NKEYS_CLIENT_NONCE_CONTEXT, Ed25519 keys with none.
 natsStatus

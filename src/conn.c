@@ -1005,7 +1005,7 @@ _escape(char *origin)
 }
 
 static natsStatus
-_connectProto(natsConnection *nc, char **proto)
+_connectProto(natsConnection *nc, char **proto, bool *pqSig)
 {
     natsStatus  s     = NATS_OK;
     natsOptions *opts = nc->opts;
@@ -1121,7 +1121,11 @@ _connectProto(natsConnection *nc, char **proto)
             NATS_FREE(errTxt);
         }
         if (s == NATS_OK)
+        {
+            // Anything longer than an Ed25519 signature is post-quantum.
+            *pqSig = (sigRawLen > NATS_CRYPTO_SIGN_BYTES);
             s = nats_Base64RawURL_EncodeString((const unsigned char*) sigRaw, sigRawLen, &sig);
+        }
     }
 
     if ((s == NATS_OK) && (opts->tokenCb != NULL))
@@ -2136,6 +2140,31 @@ _readProto(natsConnection *nc, natsBuffer **proto)
     return NATS_OK;
 }
 
+// Adds a hint to the server's error when the CONNECT may have failed because
+// of a post-quantum key or its size. The size hint does not depend on the key:
+// an Ed25519 user under a post-quantum account also sends a big CONNECT.
+static void
+_addConnectErrHint(char *err, size_t errSize, bool pqSig, const char *connectProto)
+{
+    size_t  len         = strlen(err);
+    int     connectLen  = (int) strlen(connectProto) - _CRLF_LEN_; // without the CRLF
+
+    if (pqSig && (nats_strcasestr(err, AUTHORIZATION_ERR) != NULL))
+    {
+        snprintf_truncate(err + len, errSize - len, "%s",
+                          " (post-quantum key: the server needs post-quantum support,"
+                          " and a custom signature handler must sign the nonce under"
+                          " the context '" NKEYS_CLIENT_NONCE_CONTEXT "')");
+    }
+    else if ((connectLen > SERVER_MAX_CONTROL_LINE) && (nats_strcasestr(err, MAX_CONTROL_LINE_ERR) != NULL))
+    {
+        snprintf_truncate(err + len, errSize - len,
+                          " (CONNECT of %d bytes: the server's max_connect_line is too small,"
+                          " or the server has no post-quantum support)",
+                          connectLen);
+    }
+}
+
 static natsStatus
 _sendConnect(natsConnection *nc)
 {
@@ -2143,9 +2172,10 @@ _sendConnect(natsConnection *nc)
     char        *cProto = NULL;
     natsBuffer	*proto  = NULL;
     bool        rup     = (nc->pending != NULL);
+    bool        pqSig   = false;
 
     // Create the CONNECT protocol
-    s = _connectProto(nc, &cProto);
+    s = _connectProto(nc, &cProto, &pqSig);
 
     // Because we now possibly release the connection lock in _connectProto()
     // (if there is user callbacks for jwt/signing keys), we can't have the
@@ -2211,6 +2241,8 @@ _sendConnect(natsConnection *nc)
 
             // Remove -ERR, trim spaces and quotes.
             nats_NormalizeErr(buffer);
+
+            _addConnectErrHint(buffer, sizeof(buffer), pqSig, cProto);
 
             // Look for auth errors.
             if ((authErrCode = _checkAuthError(buffer)) != 0)
@@ -4915,7 +4947,29 @@ natsConnection_Sign(natsConnection *nc, const unsigned char *payload, int payloa
     IFOK(s, _loadSeed(uc, &encodedSeed));
     IFOK(s, natsKeys_Sign(encodedSeed, NULL, 0, payload, payloadLen, sig, 64, &sigLen));
     if (s == NATS_INSUFFICIENT_BUFFER)
-        s = nats_setError(s, "a %d-byte signature does not fit in 64 bytes", sigLen);
+        s = nats_setError(s, "a %d-byte signature does not fit in 64 bytes, use natsConnection_SignWithContext",
+                          sigLen);
+
+    _freeSeed(encodedSeed);
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
+natsConnection_SignWithContext(natsConnection *nc,
+                               const unsigned char *context, int contextLen,
+                               const unsigned char *message, int messageLen,
+                               unsigned char **sig, int *sigLen)
+{
+    natsStatus  s            = NATS_OK;
+    userCreds   *uc          = NULL;
+    char        *encodedSeed = NULL;
+
+    if ((nc == NULL) || (sig == NULL) || (sigLen == NULL))
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    s = _getUserCreds(nc, &uc);
+    IFOK(s, _loadSeed(uc, &encodedSeed));
+    IFOK(s, natsKeys_SignAlloc(encodedSeed, context, contextLen, message, messageLen, sig, sigLen));
 
     _freeSeed(encodedSeed);
     return NATS_UPDATE_ERR_STACK(s);

@@ -2442,6 +2442,12 @@ typedef natsStatus (*natsUserJWTHandler)(
  *
  * The library will base64 encode this raw signature and send that to the server.
  *
+ * A post-quantum (ML-DSA) key must sign the nonce, as received, under the
+ * context `NATS client auth nonce v1` (those 25 bytes, without a terminating NUL);
+ * an Ed25519 key signs it with no context. #nats_Sign applies this rule, as do
+ * the handlers that the library sets for #natsOptions_SetUserCredentialsFromFiles,
+ * #natsOptions_SetUserCredentialsFromMemory and #natsOptions_SetNKeyFromSeed.
+ *
  * \warning There may be repeated invocations of this handler for a given connection
  * so it is crucial to always return a copy of the signature, since again,
  * the library will free the memory pointed by `signature` after each invocation
@@ -2933,13 +2939,13 @@ nats_SetMessageDeliveryPoolSize(int max);
 NATS_EXTERN void
 nats_ReleaseThreadMemory(void);
 
-/** \brief Signs a given text using the provided private key.
+/** \brief Signs the nonce sent by the server using the provided private key.
  *
  * The key is the encoded string representation of the private key, or seed.
  * This is what you get when generating an NKey using NATS tooling.
  *
- * The input is a string, generally the nonce sent by the server when
- * accepting a connection.
+ * The input is the nonce sent by the server when accepting a connection,
+ * signed as described in #natsSignatureHandler.
  *
  * This function signs the input and returns the signature through the
  * output arguments. This call allocates memory necessary to hold
@@ -2950,10 +2956,14 @@ nats_ReleaseThreadMemory(void);
  * If this function is used outside of this context, it is the user responsibility
  * to free the allocated memory when no longer needed.
  *
+ * Returns #NATS_ILLEGAL_STATE for a post-quantum seed when the library was
+ * built without post-quantum support (that needs TLS and OpenSSL 3.5 or later),
+ * or runs with an OpenSSL that does not provide ML-DSA.
+ *
  * @see natsOptions_SetNKey()
  *
  * @param encodedSeed the string encoded private key, also known as seed.
- * @param input the input to be signed.
+ * @param input the nonce to be signed.
  * @param signature the memory location of allocated memory containing the signed input.
  * @param signatureLength the size of the allocated signature.
  */
@@ -4305,8 +4315,10 @@ natsOptions_SetRetryOnFailedConnect(natsOptions *opts, bool retry,
  * the user JWT and sign the server's nonce.
  *
  * This is an option that will be used only by users that are able to
- * sign using Ed25519 (public-key signature system). Most users will probably
- * prefer the user of #natsOptions_SetUserCredentialsFromFiles().
+ * sign using their NKey. Most users will probably prefer the use of
+ * #natsOptions_SetUserCredentialsFromFiles().
+ *
+ * `sigCB` must sign as described in #natsSignatureHandler, as #nats_Sign does.
  *
  * \note natsOptions_SetUserCredentialsCallbacks() and natsOptions_SetNKey()
  * are mutually exclusive. Calling this function will remove the NKey and
@@ -4399,6 +4411,8 @@ natsOptions_SetUserCredentialsFromMemory(natsOptions *opts,
  * to the `CONNECT` protocol along with the server's nonce signature resulting
  * from the invocation of the signature handler `sigCB`.
  *
+ * `sigCB` must sign as described in #natsSignatureHandler, as #nats_Sign does.
+ *
  * \note natsOptions_SetNKey() and natsOptions_SetUserCredentialsCallbacks()
  * or natsOptions_SetUserCredentialsFromFiles() are mutually exclusive.
  * Calling this function will remove the user JWT callback and replace the
@@ -4408,7 +4422,8 @@ natsOptions_SetUserCredentialsFromMemory(natsOptions *opts,
  * @see natsSignatureHandler
  *
  * @param opts the pointer to the #natsOptions object.
- * @param pubKey the user NKey public key.
+ * @param pubKey the user NKey public key. For a post-quantum key, this is the
+ * full public key (`UPQ...`, thousands of characters), not its short ID.
  * @param sigCB the callback to invoke to sign the server nonce.
  * @param sigClosure the closure that will be passed to the `sigCB` callback.
  */
@@ -4439,7 +4454,8 @@ natsOptions_SetNKey(natsOptions             *opts,
  * @see natsSignatureHandler
  *
  * @param opts the pointer to the #natsOptions object.
- * @param pubKey the user NKey public key.
+ * @param pubKey the user NKey public key. For a post-quantum key, this is the
+ * full public key (`UPQ...`, thousands of characters), not its short ID.
  * @param seedFile the name of the file containing the user NKey seed.
  */
 NATS_EXTERN natsStatus
@@ -5897,10 +5913,18 @@ natsConnection_DrainTimeout(natsConnection *nc, int64_t timeout);
 
 /** \brief Signs any 'message' using the connection's user credentials.
  *
- * The connection must have been created with the #natsOptions_SetUserCredentialsFromFiles.
+ * The connection must have been created with options set by
+ * #natsOptions_SetUserCredentialsFromFiles, #natsOptions_SetUserCredentialsFromMemory
+ * or #natsOptions_SetNKeyFromSeed; otherwise this returns #NATS_ERR.
  *
  * This call will sign the given message with the private key extracted through
  * the user credentials file(s).
+ *
+ * If `messageLen` is 0, `message` is signed as a NUL-terminated string.
+ *
+ * \note Works only with Ed25519 keys: a post-quantum signature does not fit in
+ * 64 bytes, so this returns #NATS_INSUFFICIENT_BUFFER, or #NATS_ILLEGAL_STATE
+ * when post-quantum support is not available, and leaves `sig` unchanged.
  *
  * @param nc the pointer to the #natsConnection object.
  * @param message the byte array to sign.

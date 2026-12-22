@@ -5310,6 +5310,24 @@ void test_natsCRC16(void)
     testCond(!nats_CRC16_Validate(a, (int)sizeof(a), expected));
 }
 
+static int
+_hexToBytes(const char *hex, unsigned char *out, int outMax)
+{
+    int n = (int) (strlen(hex) / 2);
+    int i;
+
+    if (n > outMax)
+        return -1;
+    for (i = 0; i < n; i++)
+    {
+        unsigned int v = 0;
+        if (sscanf(hex + (2 * i), "%2x", &v) != 1)
+            return -1;
+        out[i] = (unsigned char) v;
+    }
+    return n;
+}
+
 void test_natsKeys(void)
 {
     natsStatus          s;
@@ -5364,6 +5382,170 @@ void test_natsKeys(void)
     s = natsKeys_Sign("SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY", nonce, 0, sig);
     testCond((s == NATS_OK)
                 && (memcmp(sig, expected, sizeof(expected)) == 0));
+}
+
+static bool
+_sha256Matches(const unsigned char *data, int dataLen, const char *expectedHex)
+{
+    nats_hash       *h = NULL;
+    unsigned char   digest[NATS_HASH_MAX_LEN];
+    unsigned char   expected[32];
+    unsigned int    len = 0;
+    bool            ok  = false;
+
+    if ((_hexToBytes(expectedHex, expected, (int) sizeof(expected)) == 32)
+        && (nats_hashNew(&h) == NATS_OK)
+        && (nats_hashWrite(h, data, dataLen) == NATS_OK)
+        && (nats_hashSum(h, digest, &len) == NATS_OK))
+    {
+        ok = ((len == 32) && (memcmp(digest, expected, 32) == 0));
+    }
+    nats_hashDestroy(h);
+    return ok;
+}
+
+void test_natsMLDSA(void)
+{
+    natsStatus      s;
+    unsigned char   seed[NATS_CRYPTO_MLDSA_SEED_BYTES];
+    unsigned char   pub[NATS_CRYPTO_MLDSA_MAX_PUBKEY_BYTES];
+    unsigned char   sig[NATS_CRYPTO_MLDSA_MAX_SIGN_BYTES];
+    unsigned char   ctx[NATS_CRYPTO_MAX_CONTEXT_BYTES + 1];
+    int             pubLen = 0;
+    int             sigLen = 0;
+    bool            valid = false;
+    int             i;
+    const char      *msg = "NATS post-quantum nkeys test vector";
+    const char      *clientCtx = "NATS client auth nonce v1";
+    // Known-answer vectors for deterministic signing, one per parameter set. Public
+    // key and signature are compared by SHA-256 to keep the test small.
+    struct
+    {
+        const char      *id;
+        natsMLDSAParam  param;
+        const char      *seed;
+        const char      *msg;
+        const char      *ctx;
+        const char      *pubSHA256;
+        const char      *sigSHA256;
+
+    } vectors[] = {
+        {"ML-DSA-44, client nonce context", natsMLDSA_44,
+            "133c3ef35f416e76e7613be7f5134c502d47414b1512cade5d77884d80005732", "FL-NS2V-Xgtx1rA", clientCtx,
+            "3db34a14d9bc9baf87a6648ef10825f86ab0a5c7a3fbc0f9fbc2ecb038b50105",
+            "a2b9390cf4844376b56bce9cfcba39f1d45b2bf63c3e229529a32b159b5b6818"},
+        {"ML-DSA-65, empty message", natsMLDSA_65,
+            "667a227f6a4a6133902a66d63293ee66dce90a3b82b52183e8415554de6deb04", "", NULL,
+            "ef9faae07a2494abb5e2c3eae7321d4ffaeab8a5a969b359581efe6866a8758d",
+            "87071d6296e386a2be2fb1fe0514d749b18b54d0f0747e672c5465a4cddf9028"},
+        {"ML-DSA-87, JWT context", natsMLDSA_87,
+            "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f", msg, "NATS jwt v2",
+            "d0bf73773cf629cd8eed8f3e02c2a4f3011f3c13288bf71c989e6cf185b50eee",
+            "dc7928fee2e967080635bfdef20edbe642c0d0d33cf241403663ea9114d4cc36"},
+    };
+
+    test("Sizes: ");
+    testCond((natsCrypto_MLDSAPublicKeyLen(natsMLDSA_44) == 1312)
+                && (natsCrypto_MLDSAPublicKeyLen(natsMLDSA_65) == 1952)
+                && (natsCrypto_MLDSAPublicKeyLen(natsMLDSA_87) == 2592)
+                && (natsCrypto_MLDSASignatureLen(natsMLDSA_44) == 2420)
+                && (natsCrypto_MLDSASignatureLen(natsMLDSA_65) == 3309)
+                && (natsCrypto_MLDSASignatureLen(natsMLDSA_87) == 4627)
+                && (natsCrypto_MLDSASignatureLen((natsMLDSAParam) 42) == 0));
+
+    memset(seed, 7, sizeof(seed));
+
+    test("Invalid parameter set: ");
+    s = natsCrypto_MLDSASign((natsMLDSAParam) 42, seed, NULL, 0, (const unsigned char*) "x", 1,
+                             false, sig, (int) sizeof(sig), &sigLen);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Context over 255 bytes: ");
+    memset(ctx, 'c', sizeof(ctx));
+    s = natsCrypto_MLDSASign(natsMLDSA_44, seed, ctx, NATS_CRYPTO_MAX_CONTEXT_BYTES + 1,
+                             (const unsigned char*) "x", 1, false, sig, (int) sizeof(sig), &sigLen);
+    testCond((s == NATS_INVALID_ARG)
+                && (strstr(nats_GetLastError(NULL), "context") != NULL));
+    nats_clearLastError();
+
+    test("Signature buffer too small: ");
+    s = natsCrypto_MLDSASign(natsMLDSA_65, seed, NULL, 0, (const unsigned char*) "x", 1,
+                             false, sig, 3308, &sigLen);
+    testCond((s == NATS_INSUFFICIENT_BUFFER) && (sigLen == 3309));
+    nats_clearLastError();
+
+    if (!natsCrypto_MLDSAAvailable())
+    {
+        test("Built without PQ support: ");
+        s = natsCrypto_MLDSASign(natsMLDSA_44, seed, NULL, 0, (const unsigned char*) "x", 1,
+                                 false, sig, (int) sizeof(sig), &sigLen);
+        testCond((s == NATS_ILLEGAL_STATE)
+                    && (strstr(nats_GetLastError(NULL), NATS_CRYPTO_NO_PQ_SUPPORT_ERR) != NULL));
+        nats_clearLastError();
+        return;
+    }
+
+    for (i = 0; i < (int) (sizeof(vectors) / sizeof(vectors[0])); i++)
+    {
+        const unsigned char *vctx    = (const unsigned char*) vectors[i].ctx;
+        int                 vctxLen  = (vctx == NULL ? 0 : (int) strlen(vectors[i].ctx));
+        const unsigned char *vmsg    = (const unsigned char*) vectors[i].msg;
+        int                 vmsgLen  = (int) strlen(vectors[i].msg);
+
+        testf("%s: public key: ", vectors[i].id);
+        s = (_hexToBytes(vectors[i].seed, seed, (int) sizeof(seed)) == NATS_CRYPTO_MLDSA_SEED_BYTES ? NATS_OK : NATS_ERR);
+        IFOK(s, natsCrypto_MLDSAPublicKey(vectors[i].param, seed, pub, (int) sizeof(pub), &pubLen));
+        testCond((s == NATS_OK)
+                    && (pubLen == natsCrypto_MLDSAPublicKeyLen(vectors[i].param))
+                    && _sha256Matches(pub, pubLen, vectors[i].pubSHA256));
+
+        testf("%s: deterministic signature: ", vectors[i].id);
+        s = natsCrypto_MLDSASign(vectors[i].param, seed, vctx, vctxLen, vmsg, vmsgLen,
+                                 true, sig, (int) sizeof(sig), &sigLen);
+        testCond((s == NATS_OK)
+                    && (sigLen == natsCrypto_MLDSASignatureLen(vectors[i].param))
+                    && _sha256Matches(sig, sigLen, vectors[i].sigSHA256));
+
+        testf("%s: verifies: ", vectors[i].id);
+        valid = false;
+        s = natsCrypto_MLDSAVerify(vectors[i].param, pub, pubLen, vctx, vctxLen, vmsg, vmsgLen,
+                                   sig, sigLen, &valid);
+        testCond((s == NATS_OK) && valid);
+
+        testf("%s: other context does not verify: ", vectors[i].id);
+        valid = true;
+        // An empty context if the vector has one, the client context otherwise.
+        s = natsCrypto_MLDSAVerify(vectors[i].param, pub, pubLen,
+                                   (vctxLen == 0 ? (const unsigned char*) clientCtx : NULL),
+                                   (vctxLen == 0 ? (int) strlen(clientCtx) : 0),
+                                   vmsg, vmsgLen, sig, sigLen, &valid);
+        testCond((s == NATS_OK) && !valid);
+    }
+
+    // Uses the last vector's key and signature (ML-DSA-87).
+    test("Verify refuses a context over 255 bytes: ");
+    s = natsCrypto_MLDSAVerify(natsMLDSA_87, pub, pubLen, ctx, NATS_CRYPTO_MAX_CONTEXT_BYTES + 1,
+                               (const unsigned char*) msg, (int) strlen(msg), sig, sigLen, &valid);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Verify refuses a public key of the wrong size: ");
+    s = natsCrypto_MLDSAVerify(natsMLDSA_65, pub, pubLen, NULL, 0,
+                               (const unsigned char*) msg, (int) strlen(msg), sig, sigLen, &valid);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Signature of the wrong size does not verify: ");
+    valid = true;
+    s = natsCrypto_MLDSAVerify(natsMLDSA_87, pub, pubLen, (const unsigned char*) "NATS jwt v2", 11,
+                               (const unsigned char*) msg, (int) strlen(msg), sig, sigLen - 1, &valid);
+    testCond((s == NATS_OK) && !valid);
+
+    test("Public key buffer too small: ");
+    s = natsCrypto_MLDSAPublicKey(natsMLDSA_87, seed, pub, 2591, &pubLen);
+    testCond(s == NATS_INSUFFICIENT_BUFFER);
+    nats_clearLastError();
 }
 
 void test_natsReadFile(void)

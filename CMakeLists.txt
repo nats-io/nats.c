@@ -77,6 +77,17 @@ if(NATS_BUILD_WITH_TLS)
   find_package(OpenSSL 1.1.1 REQUIRED)
 endif(NATS_BUILD_WITH_TLS)
 
+# Post-quantum nkeys (ML-DSA) need TLS and OpenSSL 3.5 or later.
+# CI greps the "Post-quantum nkeys: enabled/disabled" status lines; keep that wording.
+if(NOT NATS_BUILD_WITH_TLS)
+  message(STATUS "Post-quantum nkeys: disabled (they need NATS_BUILD_WITH_TLS=ON and OpenSSL 3.5 or later)")
+elseif(OPENSSL_VERSION VERSION_LESS "3.5")
+  message(STATUS "Post-quantum nkeys: disabled (OpenSSL ${OPENSSL_VERSION} is older than 3.5)")
+else()
+  add_definitions(-DNATS_HAS_PQ_NKEYS)
+  message(STATUS "Post-quantum nkeys: enabled (OpenSSL ${OPENSSL_VERSION})")
+endif()
+
 set(LIBUV_DIR "" CACHE PATH "Libuv install directory")
 set(LIBEVENT_DIR "" CACHE PATH "Libevent install directory")
 

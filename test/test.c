@@ -128,6 +128,7 @@ struct threadArg
     const char      *tokens[3];
     int             tokenCallCount;
     testCheckInfoCB checkInfoCB;
+    const char      *connectErr;
     natsSock        sock;
 
     natsSubscription *sub;
@@ -5999,10 +6000,14 @@ void test_natsSign(void)
     unsigned char       *ref    = NULL;
     int                 refLen  = 0;
     char                *sig64  = NULL;
+    unsigned char       ctx[NATS_CRYPTO_MAX_CONTEXT_BYTES + 1];
     const char          *edSeed = "SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY";
     const unsigned char *msg    = (const unsigned char*) "message";
+    const unsigned char *other  = (const unsigned char*) "other";
     const char          *pqSeed = "SUPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KR2";
     int                 pqSigLen = natsCrypto_MLDSASignatureLen(natsMLDSA_44);
+
+    memset(ctx, 'c', sizeof(ctx));
 
     test("nats_Sign invalid param 1: ");
     s = nats_Sign(NULL, "nonce", &sig, &sigLen);
@@ -6033,18 +6038,72 @@ void test_natsSign(void)
                    "AVfpO7Pw3rc56hoO1OJcFxXUCfBmO2qouchBchSlL45Fuur9zS15UzytEI1QC5wwVG7uiHIdqyfmOS6uPrwqCg") == 0));
     free(sig64);
 
+    test("nats_SignWithContext invalid arguments: ");
+    s = nats_SignWithContext(NULL, NULL, 0, msg, 7, &sig, &sigLen);
+    if (s == NATS_INVALID_ARG)
+        s = nats_SignWithContext(edSeed, NULL, 5, msg, 7, &sig, &sigLen);
+    testCond((s == NATS_INVALID_ARG) && (sig == NULL));
+    nats_clearLastError();
+
+    test("Ed25519 with an empty context is the same as nats_Sign: ");
+    s = nats_SignWithContext(edSeed, NULL, 0, (const unsigned char*) "nonce", 5, &sig, &sigLen);
+    testCond((s == NATS_OK)
+                && (sigLen == refLen)
+                && (memcmp(sig, ref, sigLen) == 0));
+    free(sig);
+    sig = NULL;
     free(ref);
+
+    test("Ed25519 signs an empty input: ");
+    s = nats_SignWithContext(edSeed, NULL, 0, NULL, 0, &sig, &sigLen);
+    testCond((s == NATS_OK) && (sigLen == NATS_CRYPTO_SIGN_BYTES));
+    free(sig);
+    sig = NULL;
+
+    test("Ed25519 with a context fails: ");
+    s = nats_SignWithContext(edSeed, ctx, 1, msg, 7, &sig, &sigLen);
+    testCond((s == NATS_INVALID_ARG)
+                && (sig == NULL)
+                && (strstr(nats_GetLastError(NULL), NKEYS_ED25519_NO_CONTEXT) != NULL));
+    nats_clearLastError();
+
+    test("Context over 255 bytes fails: ");
+    s = nats_SignWithContext(pqSeed, ctx, (int) sizeof(ctx), msg, 7, &sig, &sigLen);
+    testCond((s == NATS_INVALID_ARG)
+                && (sig == NULL)
+                && (strstr(nats_GetLastError(NULL), "the maximum is 255") != NULL));
+    nats_clearLastError();
 
     if (!natsCrypto_MLDSAAvailable())
     {
         test("Post-quantum seed without support: ");
-        s = nats_Sign(pqSeed, (const char*) msg, &sig, &sigLen);
+        s = nats_SignWithContext(pqSeed, NULL, 0, msg, 7, &sig, &sigLen);
         testCond((s == NATS_ILLEGAL_STATE)
                     && (sig == NULL)
                     && (strstr(nats_GetLastError(NULL), NATS_CRYPTO_NO_PQ_SUPPORT_ERR) != NULL));
         nats_clearLastError();
         return;
     }
+
+    // test_natsMLDSA covers the other parameter sets.
+    test("Post-quantum, empty context: ");
+    s = nats_SignWithContext(pqSeed, NULL, 0, msg, 7, &sig, &sigLen);
+    testCond((s == NATS_OK)
+                && (sigLen == pqSigLen)
+                && _pqSigVerifies(pqSeed, NULL, 0, msg, 7, sig, sigLen)
+                && !_pqSigVerifies(pqSeed, ctx, 1, msg, 7, sig, sigLen)
+                && !_pqSigVerifies(pqSeed, NULL, 0, other, 5, sig, sigLen));
+    free(sig);
+    sig = NULL;
+
+    test("Post-quantum, 255-byte context: ");
+    s = nats_SignWithContext(pqSeed, ctx, NATS_CRYPTO_MAX_CONTEXT_BYTES, msg, 7, &sig, &sigLen);
+    testCond((s == NATS_OK)
+                && (sigLen == pqSigLen)
+                && _pqSigVerifies(pqSeed, ctx, NATS_CRYPTO_MAX_CONTEXT_BYTES, msg, 7, sig, sigLen)
+                && !_pqSigVerifies(pqSeed, NULL, 0, msg, 7, sig, sigLen));
+    free(sig);
+    sig = NULL;
 
     test("nats_Sign with a post-quantum seed uses the client context: ");
     s = nats_Sign(pqSeed, (const char*) msg, &sig, &sigLen);
@@ -19389,7 +19448,7 @@ _startMockupServerThread(void *closure)
         s = natsSock_WriteFully(&ctx, info, (int) strlen(info));
         if (s == NATS_OK)
         {
-            char buffer[1024];
+            char buffer[8192];
 
             memset(buffer, 0, sizeof(buffer));
 
@@ -19399,8 +19458,14 @@ _startMockupServerThread(void *closure)
                 s = (*checkInfoCB)(buffer);
             IFOK(s, natsSock_ReadLine(&ctx, buffer, sizeof(buffer)));
         }
-        // Send PONG
-        IFOK(s, natsSock_WriteFully(&ctx, _PONG_PROTO_, _PONG_PROTO_LEN_));
+        // Send PONG, or the CONNECT error if one is set
+        if ((s == NATS_OK) && (arg->connectErr != NULL))
+        {
+            snprintf(info, sizeof(info), "-ERR '%s'\r\n", arg->connectErr);
+            s = natsSock_WriteFully(&ctx, info, (int) strlen(info));
+        }
+        else if (s == NATS_OK)
+            s = natsSock_WriteFully(&ctx, _PONG_PROTO_, _PONG_PROTO_LEN_);
 
         if (s == NATS_OK)
         {
@@ -21920,6 +21985,97 @@ void test_NKeyFromSeed(void)
     remove("seed.file");
 }
 
+// Returns a zeroed signature of `*closure` bytes.
+static natsStatus
+_fakeSigHandler(char **customErrTxt, unsigned char **psig, int *sigLen, const char *nonce, void *closure)
+{
+    int len = *(int*) closure;
+
+    *psig = (unsigned char*) NATS_CALLOC(1, len);
+    if (*psig == NULL)
+        return NATS_NO_MEMORY;
+    *sigLen = len;
+    return NATS_OK;
+}
+
+void test_ConnectErrHint(void)
+{
+    natsStatus          s;
+    natsOptions         *opts   = NULL;
+    natsConnection      *nc     = NULL;
+    natsThread          *t      = NULL;
+    char                bigKey[5000];
+    const char          *smallKey = "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4";
+    const char          *authHint = "post-quantum key: the server needs post-quantum support";
+    const char          *sizeHint = "max_connect_line is too small";
+    const char          *lastErr;
+    struct threadArg    arg;
+    int                 i;
+    struct
+    {
+        const char  *name;
+        int         sigLen;
+        const char  *key;
+        const char  *serverErr;
+        natsStatus  expectedStatus;
+        const char  *hint;
+
+    } cases[] = {
+        {"Post-quantum key, Authorization Violation: ", 2420, smallKey, "Authorization Violation", NATS_CONNECTION_AUTH_FAILED, authHint},
+        {"Ed25519 key, Authorization Violation: ", 64, smallKey, "Authorization Violation", NATS_CONNECTION_AUTH_FAILED, NULL},
+        {"Big CONNECT, control line exceeded: ", 64, bigKey, "maximum control line exceeded", NATS_ERR, sizeHint},
+        {"Small CONNECT, control line exceeded: ", 2420, smallKey, "maximum control line exceeded", NATS_ERR, NULL},
+    };
+
+    memset(bigKey, 'U', sizeof(bigKey) - 1);
+    bigKey[sizeof(bigKey) - 1] = '\0';
+
+    for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++)
+    {
+        s = _createDefaultThreadArgsForCbTests(&arg);
+        IFOK(s, natsOptions_Create(&opts));
+        IFOK(s, natsOptions_SetNKey(opts, cases[i].key, _fakeSigHandler, (void*) &cases[i].sigLen));
+        if (s == NATS_OK)
+        {
+            arg.status = NATS_ERR;
+            arg.string = "INFO {\"server_id\":\"22\",\"version\":\"latest\",\"go\":\"latest\",\"port\":4222,\"max_payload\":1048576,\"nonce\":\"nonce\"}\r\n";
+            arg.connectErr = cases[i].serverErr;
+            s = natsThread_Create(&t, _startMockupServerThread, (void*) &arg);
+        }
+        if (s == NATS_OK)
+        {
+            natsMutex_Lock(arg.m);
+            while ((s != NATS_TIMEOUT) && (arg.status != NATS_OK))
+                s = natsCondition_TimedWait(arg.c, arg.m, 2000);
+            natsMutex_Unlock(arg.m);
+        }
+        if (s != NATS_OK)
+            FAIL("Unable to setup test");
+
+        test(cases[i].name);
+        s = natsConnection_Connect(&nc, opts);
+        lastErr = nats_GetLastError(NULL);
+        testCond((s == cases[i].expectedStatus)
+                    && (lastErr != NULL)
+                    && (strstr(lastErr, cases[i].serverErr) != NULL)
+                    && ((strstr(lastErr, authHint) != NULL) == (cases[i].hint == authHint))
+                    && ((strstr(lastErr, sizeHint) != NULL) == (cases[i].hint == sizeHint)));
+        nats_clearLastError();
+
+        natsMutex_Lock(arg.m);
+        arg.done = true;
+        natsCondition_Signal(arg.c);
+        natsMutex_Unlock(arg.m);
+
+        natsThread_Join(t);
+        natsThread_Destroy(t);
+        t = NULL;
+        natsOptions_Destroy(opts);
+        opts = NULL;
+        _destroyDefaultThreadArgs(&arg);
+    }
+}
+
 void test_ConnSign(void)
 {
     natsStatus          s;
@@ -21929,9 +22085,12 @@ void test_ConnSign(void)
     const char          *ucfn   = "user.creds";
     FILE                *f      = NULL;
     unsigned char       sig[64];
+    unsigned char       *psig   = NULL;
     const char          *pqSeed = "SUPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KR2";
     const unsigned char *nonce  = (const unsigned char*) "nonce";
+    const unsigned char *pctx   = (const unsigned char*) "ctx";
     char                pqCreds[256];
+    int                 psigLen = 0;
     const unsigned char expected[] = {
             155, 157,   8, 183,  93, 154,  78,   7,
             219,  39,  11,  16, 134, 231,  46, 142,
@@ -21992,6 +22151,23 @@ void test_ConnSign(void)
                 && (sig != NULL)
                 && (memcmp((void*) sig, expected, sizeof(expected)) == 0));
 
+    test("Sign with context, invalid arguments: ");
+    s = natsConnection_SignWithContext(NULL, NULL, 0, nonce, 5, &psig, &psigLen);
+    if (s == NATS_INVALID_ARG)
+        s = natsConnection_SignWithContext(nc, NULL, 0, nonce, 5, NULL, &psigLen);
+    if (s == NATS_INVALID_ARG)
+        s = natsConnection_SignWithContext(nc, NULL, 0, nonce, 5, &psig, NULL);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Sign with empty context: ");
+    s = natsConnection_SignWithContext(nc, NULL, 0, nonce, 5, &psig, &psigLen);
+    testCond((s == NATS_OK)
+                && (psigLen == (int) sizeof(expected))
+                && (memcmp((void*) psig, expected, sizeof(expected)) == 0));
+    free(psig);
+    psig = NULL;
+
     natsConnection_Destroy(nc);
     nc = NULL;
     natsOptions_Destroy(opts);
@@ -22012,9 +22188,16 @@ void test_ConnSign(void)
         memset(sig, 0xAB, sizeof(sig));
         s = natsConnection_Sign(nc, nonce, 5, sig);
         testCond((s == NATS_INSUFFICIENT_BUFFER)
-                    && (strstr(nats_GetLastError(NULL), "does not fit in 64 bytes") != NULL)
+                    && (strstr(nats_GetLastError(NULL), "natsConnection_SignWithContext") != NULL)
                     && (sig[0] == 0xAB) && (sig[63] == 0xAB));
         nats_clearLastError();
+
+        test("Post-quantum sign with context: ");
+        s = natsConnection_SignWithContext(nc, pctx, 3, nonce, 5, &psig, &psigLen);
+        testCond((s == NATS_OK)
+                    && (psigLen == natsCrypto_MLDSASignatureLen(natsMLDSA_44))
+                    && _pqSigVerifies(pqSeed, pctx, 3, nonce, 5, psig, psigLen));
+        free(psig);
     }
     else
     {

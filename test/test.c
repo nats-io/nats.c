@@ -3455,7 +3455,7 @@ void test_natsOptions(void)
             && (opts->sigClosure == NULL));
 
     test("Set UserCredsFromMemory: ");
-    const char *jwtAndSeed = "-----BEGIN NATS USER JWT----\nsome user jwt\n-----END NATS USER JWT-----\n\n-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n";
+    const char *jwtAndSeed = "-----BEGIN NATS USER JWT----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n\n-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n";
     s = natsOptions_SetUserCredentialsFromMemory(opts, jwtAndSeed);
     testCond((s == NATS_OK)
             && (opts->userCreds != NULL)
@@ -5779,6 +5779,8 @@ void test_natsGetJWTOrSeed(void)
         "---\nabc\n--\n---START---\nsome value\n---END---\n----\ndef\n--- ---\n",
         "nothing first\nthen it starts\n\r\n  --- START ---\r\n\n\n\r\nsome value\n--- END ---\n\n---START---\nof something else\n---END---\n",
         "--- START ---\nsome value\n\n\n--- END ---\n",
+        "--- START ---\n  \tsome value \t\r\n--- END ---\n",
+        "-----BEGIN NATS USER JWT-----\nsome value\n-----END NATS USER JWT-----\n",
     };
     const char *invalids[] = {
         "-- JWT -- START ----\nsome value\n--- END ---\n",
@@ -5811,6 +5813,13 @@ void test_natsGetJWTOrSeed(void)
             testCond((s == NATS_NOT_FOUND) && (val == NULL));
         }
     }
+
+    test("Two creds sets, the first is read: ");
+    s = nats_GetJWTOrSeed(&val, "--- JWT ---\njwt1\n--- END ---\n--- SEED ---\nseed1\n--- END ---\n"
+                                "--- JWT ---\njwt2\n--- END ---\n--- SEED ---\nseed2\n--- END ---\n", 1);
+    testCond((s == NATS_OK) && (val != NULL) && (strcmp(val, "seed1") == 0));
+    free(val);
+    val = NULL;
 }
 
 void test_natsHostIsIP(void)
@@ -21217,7 +21226,7 @@ _userJWTCB(char **userJWT, char **customErrTxt, void *closure)
         }
     }
 
-    *userJWT = strdup("some user jwt");
+    *userJWT = strdup("eyJ0eXAiOiJKV1QifQ.e30.c2ln");
 
     return NATS_OK;
 }
@@ -21273,7 +21282,7 @@ static natsStatus
 _checkJWTAndSigCB(char *buffer)
 {
     // UserJWT callback should have returned this...
-    if (strstr(buffer, "some user jwt") == NULL)
+    if (strstr(buffer, "eyJ0eXAiOiJKV1QifQ.e30.c2ln") == NULL)
         return NATS_ERR;
 
     // The server is sending the nonce "nonce" and we
@@ -21479,8 +21488,8 @@ void test_UserCredsFromMemory(void)
     natsThread          *t      = NULL;
     struct threadArg    arg;
 
-    const char          *jwtAndSeed     = "-----BEGIN NATS USER JWT----\nsome user jwt\n-----END NATS USER JWT-----\n\n-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n";
-    const char          *jwtWithoutSeed = "-----BEGIN NATS USER JWT----\nsome user jwt\n-----END NATS USER JWT-----\n";
+    const char          *jwtAndSeed     = "-----BEGIN NATS USER JWT----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n\n-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n";
+    const char          *jwtWithoutSeed = "-----BEGIN NATS USER JWT----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n";
 
     s = natsOptions_Create(&opts);
     if (s != NATS_OK)
@@ -21592,13 +21601,15 @@ void test_UserCredsFromFiles(void)
     const char          *snhfn  = "seednh.txt";
     const char          *nusfn  = "nouors.txt";
     FILE                *f      = NULL;
+    char                *jwt    = NULL;
+    char                fn[64];
 
     f = fopen(ucfn, "w");
     if (f == NULL)
         s = NATS_ERR;
     else
     {
-        int res = fputs("-----BEGIN NATS USER JWT----\nsome user jwt\n-----END NATS USER JWT-----\n\n-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n", f);
+        int res = fputs("-----BEGIN NATS USER JWT----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n\n-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n", f);
         if (res < 0)
             s = NATS_ERR;
 
@@ -21689,6 +21700,45 @@ void test_UserCredsFromFiles(void)
                 && (opts2->sigHandler == natsConn_signatureHandler)
                 && (opts2->sigClosure == (void*) opts2->userCreds));
     natsOptions_Destroy(opts2);
+
+    test("Post-quantum seed in the JWT's place is refused, and not in the error: ");
+    _createConfFile(fn, (int) sizeof(fn),
+                    "-----BEGIN USER NKEY SEED-----\nSUPQ2AFUMQP4C7C5F3CIWQ4QWGIZQSPZ3QOMVLPKB6Y3QHPNVWUARMCTUQJBA\n-----END USER NKEY SEED-----\n\n"
+                    "-----BEGIN NATS USER JWT-----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n");
+    s = natsOptions_SetUserCredentialsFromFiles(opts, fn, NULL);
+    IFOK(s, natsConn_userCreds(&jwt, NULL, opts->userJWTClosure));
+    testCond((s == NATS_ERR) && (jwt == NULL)
+                && (strstr(nats_GetLastError(NULL), "invalid JWT in") != NULL)
+                && (strstr(nats_GetLastError(NULL), "SUPQ2") == NULL));
+    nats_clearLastError();
+    remove(fn);
+
+    test("Non-JWT with a post-quantum seed is refused: ");
+    s = natsOptions_SetUserCredentialsFromMemory(opts,
+            "-----BEGIN NATS USER JWT-----\nsome user jwt\n-----END NATS USER JWT-----\n\n"
+            "-----BEGIN USER NKEY SEED-----\nSUPQ2AFUMQP4C7C5F3CIWQ4QWGIZQSPZ3QOMVLPKB6Y3QHPNVWUARMCTUQJBA\n-----END USER NKEY SEED-----\n");
+    IFOK(s, natsConn_userCreds(&jwt, NULL, opts->userJWTClosure));
+    testCond((s == NATS_ERR) && (jwt == NULL)
+                && (strstr(nats_GetLastError(NULL), "invalid JWT in user credentials") != NULL));
+    nats_clearLastError();
+
+    test("Non-JWT with a classical seed is sent as before: ");
+    s = natsOptions_SetUserCredentialsFromMemory(opts,
+            "-----BEGIN NATS USER JWT-----\nsome user jwt\n-----END NATS USER JWT-----\n\n"
+            "-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n");
+    IFOK(s, natsConn_userCreds(&jwt, NULL, opts->userJWTClosure));
+    testCond((s == NATS_OK) && (jwt != NULL) && (strcmp(jwt, "some user jwt") == 0));
+    free(jwt);
+    jwt = NULL;
+
+    test("Undecorated file with a lone JWT: ");
+    _createConfFile(fn, (int) sizeof(fn), "  eyJ0eXAiOiJKV1QifQ.e30.c2ln \r\n");
+    s = natsOptions_SetUserCredentialsFromFiles(opts, fn, NULL);
+    IFOK(s, natsConn_userCreds(&jwt, NULL, opts->userJWTClosure));
+    testCond((s == NATS_OK) && (jwt != NULL) && (strcmp(jwt, "eyJ0eXAiOiJKV1QifQ.e30.c2ln") == 0));
+    free(jwt);
+    jwt = NULL;
+    remove(fn);
 
     pid = _startServer("nats://127.0.0.1:4222", NULL, true);
     CHECK_SERVER_STARTED(pid);
@@ -22110,6 +22160,14 @@ void test_NKeyFromSeedFile(void)
                 && (opts->sigHandler != NULL));
     remove(fn);
 
+    test("Ed25519 seed with spaces and CRLF: ");
+    _createConfFile(fn, (int) sizeof(fn), " \tSUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY \r\n");
+    s = natsOptions_SetNKeyFromSeedFile(opts, fn);
+    testCond((s == NATS_OK)
+                && (opts->nkey != NULL)
+                && (strcmp(opts->nkey, "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4") == 0));
+    remove(fn);
+
     test("Post-quantum seed: ");
     _createConfFile(fn, (int) sizeof(fn), "SUPQ2AFUMQP4C7C5F3CIWQ4QWGIZQSPZ3QOMVLPKB6Y3QHPNVWUARMCTUQJBA\n");
     s = natsOptions_SetNKeyFromSeedFile(opts, fn);
@@ -22272,7 +22330,8 @@ void test_ConnSign(void)
         s = NATS_ERR;
     else
     {
-        int res = fputs("SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n", f);
+        int res = fputs("-----BEGIN NATS USER JWT-----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n\n"
+                        "-----BEGIN USER NKEY SEED-----\nSUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY\n-----END USER NKEY SEED-----\n", f);
         if (res < 0)
             s = NATS_ERR;
 
@@ -22281,7 +22340,7 @@ void test_ConnSign(void)
         f = NULL;
     }
     IFOK(s, natsOptions_Create(&opts));
-    IFOK(s, natsOptions_SetUserCredentialsFromFiles(opts, ucfn, ucfn));
+    IFOK(s, natsOptions_SetUserCredentialsFromFiles(opts, ucfn, NULL));
     testCond(s == NATS_OK);
 
     test("Connect ok: ");
@@ -22360,6 +22419,145 @@ void test_ConnSign(void)
     _stopServer(pid);
 
     remove(ucfn);
+}
+
+struct pqSigArg
+{
+    const char  *seed;
+    const char  *ctx;
+};
+
+// Signs the nonce with the seed in `closure`, under its context.
+static natsStatus
+_pqContextSigHandler(char **customErrTxt, unsigned char **psig, int *sigLen, const char *nonce, void *closure)
+{
+    struct pqSigArg *arg = (struct pqSigArg*) closure;
+
+    return nats_SignWithContext(arg->seed,
+                                (const unsigned char*) arg->ctx, (int) strlen(arg->ctx),
+                                (const unsigned char*) nonce, (int) strlen(nonce),
+                                psig, sigLen);
+}
+
+// Connects with `opts` if `s` is NATS_OK, then destroys the connection and `opts`.
+static natsStatus
+_pqConnect(natsStatus s, natsOptions *opts)
+{
+    natsConnection  *nc = NULL;
+
+    IFOK(s, natsConnection_Connect(&nc, opts));
+    natsConnection_Destroy(nc);
+    natsOptions_Destroy(opts);
+    return s;
+}
+
+void test_PQConnect(void)
+{
+    natsStatus      s;
+    natsOptions     *opts       = NULL;
+    natsPid         pid         = NATS_INVALID_PID;
+    natsBuffer      *buf        = NULL;
+    char            *pubKey     = NULL;
+    char            seed[128];
+    char            fn[64];
+    char            txt[128];
+    int             i;
+    struct pqSigArg clientCtx   = {seed, NKEYS_CLIENT_NONCE_CONTEXT};
+    struct pqSigArg emptyCtx    = {seed, ""};
+    struct pqSigArg leafCtx     = {seed, "NATS leaf auth nonce v1"};
+    const char      *seedFile   = "pq/user-mldsa65.nk";
+    const char      *algs[]     = {"ed25519", "mldsa44", "mldsa65", "mldsa87"};
+
+    // The test/pq fixtures need a server with post-quantum support (nkeys v0.5.1, jwt v2.9.1).
+    if (!serverVersionAtLeast(2,15,4))
+    {
+        snprintf(txt, sizeof(txt), "Skipping since requires server version of at least 2.15.4, got %s: ", NATS_SAFE_STR(serverVersion));
+        test(txt);
+        testCond(true);
+        return;
+    }
+    if (!natsCrypto_MLDSAAvailable())
+    {
+        test("Skipping since built without post-quantum support: ");
+        testCond(true);
+        return;
+    }
+
+    s = nats_ReadFile(&buf, 128, seedFile);
+    if (s == NATS_OK)
+    {
+        snprintf(seed, sizeof(seed), "%s", natsBuf_Data(buf));
+        seed[strcspn(seed, "\r\n")] = '\0';
+        s = natsKeys_PublicKey(seed, &pubKey);
+    }
+    natsBuf_Destroy(buf);
+    if (s != NATS_OK)
+        FAIL("Unable to setup test");
+
+    // nkey.conf lists each user by its full public key.
+    pid = _startServer("nats://127.0.0.1:4222", "-c pq/nkey.conf", true);
+    CHECK_SERVER_STARTED(pid);
+
+    for (i = 0; i < (int) (sizeof(algs) / sizeof(algs[0])); i++)
+    {
+        snprintf(fn, sizeof(fn), "pq/user-%s.nk", algs[i]);
+        snprintf(txt, sizeof(txt), "Nkey-only %s user from the seed file: ", algs[i]);
+        test(txt);
+        s = natsOptions_Create(&opts);
+        IFOK(s, natsOptions_SetNKeyFromSeedFile(opts, fn));
+        testCond(_pqConnect(s, opts) == NATS_OK);
+    }
+
+    test("Nkey-only user with the public key and seed file: ");
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetNKeyFromSeed(opts, pubKey, seedFile));
+    testCond(_pqConnect(s, opts) == NATS_OK);
+
+    // The same handler under the client context connects, so the refusals
+    // below come from the context alone.
+    test("Nonce signed under the client context by a custom handler: ");
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetNKey(opts, pubKey, _pqContextSigHandler, (void*) &clientCtx));
+    testCond(_pqConnect(s, opts) == NATS_OK);
+
+    test("Nonce signed under the empty context is refused: ");
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetNKey(opts, pubKey, _pqContextSigHandler, (void*) &emptyCtx));
+    testCond(_pqConnect(s, opts) == NATS_CONNECTION_AUTH_FAILED);
+    nats_clearLastError();
+
+    test("Nonce signed under the leafnode context is refused: ");
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetNKey(opts, pubKey, _pqContextSigHandler, (void*) &leafCtx));
+    testCond(_pqConnect(s, opts) == NATS_CONNECTION_AUTH_FAILED);
+    nats_clearLastError();
+
+    _stopServer(pid);
+
+    // An ML-DSA-65 operator and account, with users of each algorithm. The
+    // ML-DSA-87 user's CONNECT is about 17 KB.
+    pid = _startServer("nats://127.0.0.1:4222", "-c pq/operator.conf", true);
+    CHECK_SERVER_STARTED(pid);
+
+    for (i = 0; i < (int) (sizeof(algs) / sizeof(algs[0])); i++)
+    {
+        snprintf(fn, sizeof(fn), "pq/user-%s.creds", algs[i]);
+        snprintf(txt, sizeof(txt), "JWT %s user from the creds file: ", algs[i]);
+        test(txt);
+        s = natsOptions_Create(&opts);
+        IFOK(s, natsOptions_SetUserCredentialsFromFiles(opts, fn, NULL));
+        testCond(_pqConnect(s, opts) == NATS_OK);
+    }
+
+    test("Expired user is refused: ");
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetUserCredentialsFromFiles(opts, "pq/user-mldsa65-expired.creds", NULL));
+    testCond(_pqConnect(s, opts) == NATS_CONNECTION_AUTH_FAILED);
+    nats_clearLastError();
+
+    _stopServer(pid);
+
+    NATS_FREE(pubKey);
 }
 
 void test_WriteDeadline(void)

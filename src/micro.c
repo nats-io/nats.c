@@ -373,22 +373,29 @@ _stop_service(microService *m, bool unsubscribe, bool release)
 
         if (unsubscribe)
         {
+            // Try to stop all endpoints, even if one fails, and report the
+            // first error.
             for (ep = m->first_ep; ep != NULL; ep = ep->next)
             {
-                if (err = micro_stop_endpoint(ep), err != NULL)
-                {
-                    err = microError_Wrapf(err, "failed to stop service '%s', stopping endpoint '%s'", m->cfg->Name, ep->config->Name);
-                    _unlock_service(m);
-                    return err;
-                }
+                microError *epErr = micro_stop_endpoint(ep);
+
+                if (epErr == NULL)
+                    continue;
+
+                if (err == NULL)
+                    err = microError_Wrapf(epErr, "failed to stop service '%s', stopping endpoint '%s'", m->cfg->Name, ep->config->Name);
+                else
+                    microError_Destroy(epErr);
             }
         }
     }
 
     _unlock_service(m);
 
+    // Always release the caller's reference (if asked to), even if stopping
+    // an endpoint failed, otherwise the service would never be freed.
     _release_service(m, release);
-    return NULL;
+    return err;
 }
 
 void micro_retain_service(microService *m)

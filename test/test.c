@@ -43496,6 +43496,144 @@ void test_MicroServiceStopsOnClosedConn(void)
     _stopServer(serverPid);
 }
 
+static void
+_microBlockingClosedCb(natsConnection *nc, void *closure)
+{
+    struct threadArg *arg = (struct threadArg*) closure;
+
+    _closedCb(nc, closure);
+
+    natsMutex_Lock(arg->m);
+    // Hold the async callback thread so that the micro closed handler does not
+    // run (and stop the services) before the test calls microService_Destroy.
+    while (!arg->done)
+        natsCondition_Wait(arg->c, arg->m);
+    // Let the test know that we no longer use arg.
+    arg->control = 1;
+    natsCondition_Broadcast(arg->c);
+    natsMutex_Unlock(arg->m);
+}
+
+static microError *
+_microBlockingHandler(microRequest *req)
+{
+    struct threadArg *arg = (struct threadArg*) microRequest_GetServiceState(req);
+
+    natsMutex_Lock(arg->m);
+    arg->msgReceived = true;
+    natsCondition_Broadcast(arg->c);
+    // Keep the endpoint's subscription from completing until the test is done.
+    while (!arg->done)
+        natsCondition_Wait(arg->c, arg->m);
+    natsMutex_Unlock(arg->m);
+    return NULL;
+}
+
+void test_MicroServiceDestroyOnClosedConn(void)
+{
+    natsStatus s;
+    natsConnection *nc = NULL;
+    natsOptions *opts = NULL;
+    natsPid serverPid = NATS_INVALID_PID;
+    struct threadArg arg;
+    microService *m = NULL;
+    microError *err = NULL;
+    microEndpointConfig ep_cfg = {
+        .Name = "do",
+        .Subject = "svc.do",
+        .Handler = _microBlockingHandler,
+    };
+    microEndpointConfig *eps[] = {&ep_cfg};
+    microServiceConfig cfg = {
+        .Name = "test",
+        .Version = "1.0.0",
+    };
+    int refs = 0;
+
+    s = _createDefaultThreadArgsForCbTests(&arg);
+    if (s == NATS_OK)
+        opts = _createReconnectOptions();
+
+    if ((opts == NULL) ||
+        (natsOptions_SetURL(opts, NATS_DEFAULT_URL) != NATS_OK) ||
+        (natsOptions_SetClosedCB(opts, _microBlockingClosedCb, (void*) &arg) != NATS_OK) ||
+        (natsOptions_SetAllowReconnect(opts, false) != NATS_OK))
+    {
+        FAIL("Unable to setup test for MicroServiceDestroyOnClosedConn!");
+    }
+
+    serverPid = _startServer("nats://127.0.0.1:4222", NULL, true);
+    CHECK_SERVER_STARTED(serverPid);
+
+    test("Connect for microservice: ");
+    testCond(NATS_OK == natsConnection_Connect(&nc, opts));
+
+    _startMicroserviceOK(&m, nc, &cfg, eps, 1, &arg);
+
+    test("Send a request that the handler holds on to: ");
+    s = natsConnection_PublishString(nc, "svc.do", "");
+    natsMutex_Lock(arg.m);
+    while ((s != NATS_TIMEOUT) && !arg.msgReceived)
+        s = natsCondition_TimedWait(arg.c, arg.m, 1000);
+    natsMutex_Unlock(arg.m);
+    testCond(s == NATS_OK);
+
+    test("Close the connection: ");
+    natsConnection_Close(nc);
+    testCond(natsConnection_IsClosed(nc));
+
+    test("Wait for the (blocked) closed callback: ");
+    testCond(_waitForConnClosed(&arg) == NATS_OK);
+
+    // Keep an extra reference so that we can inspect the service after
+    // microService_Destroy() released the caller's reference.
+    micro_retain_service(m);
+
+    // The endpoint's subscription has not completed yet, so this attempts to
+    // drain it, on a closed connection.
+    test("Destroy the service once: ");
+    err = microService_Destroy(m);
+    testCond(err == NULL);
+
+    // Unblock the handler and the closed callback.
+    natsMutex_Lock(arg.m);
+    arg.done = true;
+    natsCondition_Broadcast(arg.c);
+    natsMutex_Unlock(arg.m);
+
+    _waitForMicroservicesAllDone(&arg);
+
+    // The connection's reference is released right after the done handler
+    // returns, so poll for it.
+    test("Only the test's reference is left: ");
+    for (int i = 0; i < 100; i++)
+    {
+        natsMutex_Lock(m->service_mu);
+        refs = m->refs;
+        natsMutex_Unlock(m->service_mu);
+        if (refs == 1)
+            break;
+        nats_Sleep(10);
+    }
+    testCond(refs == 1);
+
+    // This frees the service.
+    micro_release_service(m);
+
+    test("Wait for the closed callback to return: ");
+    s = NATS_OK;
+    natsMutex_Lock(arg.m);
+    while ((s != NATS_TIMEOUT) && (arg.control != 1))
+        s = natsCondition_TimedWait(arg.c, arg.m, 1000);
+    natsMutex_Unlock(arg.m);
+    testCond(s == NATS_OK);
+
+    natsOptions_Destroy(opts);
+    natsConnection_Destroy(nc);
+    _destroyDefaultThreadArgs(&arg);
+    _stopServer(serverPid);
+}
+
 void test_MicroServiceStopsWhenServerStops(void)
 {
     natsStatus s;

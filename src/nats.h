@@ -10950,7 +10950,8 @@ microService_AddGroup(microGroup **new_group, microService *m, microGroupConfig 
 /** @brief Destroys a microservice, stopping it first if needed.
  *
  * @note This function may fail while stopping the service, do not assume
- * unconditional success if clean up is important.
+ * unconditional success if clean up is important. Even when an error is
+ * returned, the service is released and must not be used, or destroyed, again.
  *
  * @param m the #microService to stop and destroy.
  *

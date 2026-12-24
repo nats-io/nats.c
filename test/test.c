@@ -5331,7 +5331,9 @@ _hexToBytes(const char *hex, unsigned char *out, int outMax)
 void test_natsKeys(void)
 {
     natsStatus          s;
-    unsigned char       sig[NATS_CRYPTO_SIGN_BYTES];
+    unsigned char       sig[NATS_CRYPTO_MAX_SIGN_BYTES];
+    int                 sigLen     = 0;
+    const char          *edSeed    = "SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY";
     const char          *nonceVal  = "nonce";
     const unsigned char *nonce     = (const unsigned char*) nonceVal;
     const unsigned char expected[] = {
@@ -5346,23 +5348,24 @@ void test_natsKeys(void)
     };
 
     test("Invalid key: ");
-    s = natsKeys_Sign("ABC", nonce, 0, sig);
+    s = natsKeys_Sign("ABC", NULL, 0, nonce, 5, sig, (int) sizeof(sig), &sigLen);
     testCond((s == NATS_ERR)
             && (nats_GetLastError(NULL) != NULL)
-            && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_ENCODED_KEY) != NULL));
+            && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_SEED) != NULL));
     nats_clearLastError();
 
     // This is generated from XYTHISISNOTAVALIDSEED with correct checksum.
     // Expect to get invalid seed
     test("Invalid seed: ");
-    s = natsKeys_Sign("LBMVISCJKNEVGTSPKRAVMQKMJFCFGRKFIQ52C", nonce, 0, sig);
+    s = natsKeys_Sign("LBMVISCJKNEVGTSPKRAVMQKMJFCFGRKFIQ52C", NULL, 0, nonce, 5, sig, (int) sizeof(sig), &sigLen);
     testCond((s == NATS_ERR)
                 && (nats_GetLastError(NULL) != NULL)
                 && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_SEED) != NULL));
     nats_clearLastError();
 
+    // A seed with the unknown role B.
     test("Invalid prefix: ");
-    s = natsKeys_Sign("SBAUEQ2EIVDEOSCJJJFUYTKOJ5IFCUSTKRKVMV2YLFNECQSDIRCUMR2IJFFEWTCNJZHVAUKSKNKFKVSXLBMVUQKCINCEKRSHJBEUUS2MJVHE6UCRKJJVIVKWK5MFSWV2QA", nonce, 0, sig);
+    s = natsKeys_Sign("SBAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YHZX4", NULL, 0, nonce, 5, sig, (int) sizeof(sig), &sigLen);
     testCond((s == NATS_ERR)
                 && (nats_GetLastError(NULL) != NULL)
                 && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_PREFIX) != NULL));
@@ -5371,7 +5374,7 @@ void test_natsKeys(void)
     // This is the valid seed: SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY
     // Make the checksum incorrect by changing last 2 bytes.
     test("Invalid checksum: ");
-    s = natsKeys_Sign("SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4AA", nonce, 0, sig);
+    s = natsKeys_Sign("SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4AA", NULL, 0, nonce, 5, sig, (int) sizeof(sig), &sigLen);
     testCond((s == NATS_ERR)
                 && (nats_GetLastError(NULL) != NULL)
                 && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_CHECKSUM) != NULL));
@@ -5379,9 +5382,103 @@ void test_natsKeys(void)
 
     // Now use valid SEED
     test("Sign ok: ");
-    s = natsKeys_Sign("SUAMK2FG4MI6UE3ACF3FK3OIQBCEIEZV7NSWFFEW63UXMRLFM2XLAXK4GY", nonce, 0, sig);
+    s = natsKeys_Sign(edSeed, NULL, 0, nonce, 5, sig, (int) sizeof(sig), &sigLen);
     testCond((s == NATS_OK)
+                && (sigLen == NATS_CRYPTO_SIGN_BYTES)
                 && (memcmp(sig, expected, sizeof(expected)) == 0));
+
+    test("Sign into a small buffer: ");
+    s = natsKeys_Sign(edSeed, NULL, 0, nonce, 5, sig, 63, &sigLen);
+    testCond((s == NATS_INSUFFICIENT_BUFFER) && (sigLen == NATS_CRYPTO_SIGN_BYTES));
+    nats_clearLastError();
+
+    test("Sign with invalid arguments: ");
+    s = natsKeys_Sign(edSeed, NULL, 0, NULL, 5, sig, (int) sizeof(sig), &sigLen);
+    if (s == NATS_INVALID_ARG)
+        s = natsKeys_Sign(edSeed, NULL, 0, nonce, -1, sig, (int) sizeof(sig), &sigLen);
+    if (s == NATS_INVALID_ARG)
+        s = natsKeys_Sign(edSeed, NULL, 1, nonce, 5, sig, (int) sizeof(sig), &sigLen);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Curve seed cannot sign: ");
+    s = natsKeys_Sign("SXAHOB3NBJZRRJL5HQLMC4SRWJTELX2MF6D6XQEZFKYXP65FDW4SYKQZVQ", NULL, 0, nonce, 5, sig, (int) sizeof(sig), &sigLen);
+    testCond((s == NATS_ERR)
+                && (strstr(nats_GetLastError(NULL), NKEYS_CURVE_SEED_CANNOT_SIGN) != NULL));
+    nats_clearLastError();
+}
+
+void test_natsKeysDecodeSeed(void)
+{
+    // Known-answer seed vectors: one per algorithm accepted, one per kind of fault
+    // rejected.
+    const struct
+    {
+        const char  *input;
+        natsKeyAlg  alg;
+        char        role;
+        const char  *seedHex;
+
+    } accepted[] = {
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA", natsKeyAlg_Ed25519, 'U', "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60" }, // RFC 8032 test 1
+        { "SXAHOB3NBJZRRJL5HQLMC4SRWJTELX2MF6D6XQEZFKYXP65FDW4SYKQZVQ", natsKeyAlg_X25519, 'X', "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a" }, // RFC 7748 Alice's key
+        { "SUPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KR2", natsKeyAlg_MLDSA44, 'U', "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" },
+        { "SUPQ3ACQKFJFGVCVKZLVQWK2LNOF2XS7MBQWEY3EMVTGO2DJNJVWY3LON7SYE", natsKeyAlg_MLDSA65, 'U', "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f" },
+        { "SUPQ5ADAMFRGGZDFMZTWQ2LKNNWG23TPOBYXE43UOV3HO6DZPJ5XY7L6P4M4A", natsKeyAlg_MLDSA87, 'U', "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" },
+        { "SXPQWAEAQGBIHBEFQ2DYRCMKROGI3DUPSCIZFE4USWLJPGEZTKNZZHM6T6A26", natsKeyAlg_XWingMLDSA44, 'X', "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" },
+    };
+    // Each rejection is checked for its reason, so the wrong check firing is caught.
+    const struct
+    {
+        const char  *input;
+        const char  *reason;
+
+    } rejected[] = {
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA\x0a", "59 characters" },
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCB", NKEYS_INVALID_ENCODED_KEY },
+        { "suaj2ynrtxx72wtaxkcev5es5qwmircjyvuxwmtjdfydxladdsxh6yalca", NKEYS_INVALID_ENCODED_KEY },
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA======", "64 characters" },
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA ", "59 characters" },
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIR\xe9JYVUXWMTJDFYDXLADDSXH6YALCA", NKEYS_INVALID_ENCODED_KEY },
+        { "SUAJ2YNRTXX72WTAXKCEA5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALCA", NKEYS_INVALID_CHECKSUM },
+        { "UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAL", "56 characters" },
+        { "SBAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YHZX4", NKEYS_INVALID_PREFIX },
+        { "", "0 characters" },
+        { "SUAJ2YNRTXX72WTAXKCEV5ES5QWMIRCJYVUXWMTJDFYDXLADDSXH6YALC", "57 characters" },
+        { "SUPQ2PZAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H7PEO", "invalid header" },
+        { "SUPQ2QBAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KH4", "invalid header" },
+        { "SXPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H5646", "role X does not go with param 2" },
+        { "SOPQ5ADAMFRGGZDFMZTWQ2LKNNWG23TPOBYXE43UOV3HO6DZPJ5XY7L6IK6A", "60 characters" },
+        { "SAPQ3ACQKFJFGVCVKZLVQWK2LNOF2XS7MBQWEY3EMVTGO2DJNJVWY3LON6QQ4", NKEYS_INVALID_CHECKSUM },
+        { "SUPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KR3", NKEYS_INVALID_ENCODED_KEY },
+    };
+    natsStatus      s;
+    natsKeySeed     seed;
+    unsigned char   expected[NKEYS_SEED_BYTES];
+    char            buf[64];
+    int             i;
+
+    for (i=0; i<(int)(sizeof(accepted)/sizeof(accepted[0])); i++)
+    {
+        snprintf(buf, sizeof(buf), "Accepted %d: ", i);
+        test(buf);
+        s = natsKeys_DecodeSeed(accepted[i].input, &seed);
+        testCond((s == NATS_OK)
+                    && (seed.alg == accepted[i].alg)
+                    && (seed.role == accepted[i].role)
+                    && (_hexToBytes(accepted[i].seedHex, expected, (int) sizeof(expected)) == NKEYS_SEED_BYTES)
+                    && (memcmp(seed.seed, expected, NKEYS_SEED_BYTES) == 0));
+    }
+    for (i=0; i<(int)(sizeof(rejected)/sizeof(rejected[0])); i++)
+    {
+        snprintf(buf, sizeof(buf), "Rejected %d: ", i);
+        test(buf);
+        s = natsKeys_DecodeSeed(rejected[i].input, &seed);
+        testCond((s == NATS_ERR)
+                    && (strstr(nats_GetLastError(NULL), NKEYS_INVALID_SEED) != NULL)
+                    && (strstr(nats_GetLastError(NULL), rejected[i].reason) != NULL));
+        nats_clearLastError();
+    }
 }
 
 static bool
@@ -5869,12 +5966,43 @@ void test_natsWaitReady(void)
     _destroyDefaultThreadArgs(&arg);
 }
 
+// Verifies an ML-DSA signature with the public key of a post-quantum seed.
+static bool
+_pqSigVerifies(const char *encodedSeed,
+               const unsigned char *context, int contextLen,
+               const unsigned char *input, int inputLen,
+               const unsigned char *sig, int sigLen)
+{
+    natsKeySeed     seed;
+    natsMLDSAParam  param;
+    unsigned char   pub[NATS_CRYPTO_MLDSA_MAX_PUBKEY_BYTES];
+    int             pubLen = 0;
+    bool            valid  = false;
+    natsStatus      s;
+
+    s = natsKeys_DecodeSeed(encodedSeed, &seed);
+    if (s != NATS_OK)
+        return false;
+
+    param = natsKeys_MLDSAParam(seed.alg);
+    s = natsCrypto_MLDSAPublicKey(param, seed.seed, pub, (int) sizeof(pub), &pubLen);
+    IFOK(s, natsCrypto_MLDSAVerify(param, pub, pubLen, context, contextLen,
+                                   input, inputLen, sig, sigLen, &valid));
+    return ((s == NATS_OK) && valid);
+}
+
 void test_natsSign(void)
 {
-    unsigned char   *sig   = NULL;
-    int             sigLen = 0;
-    char            *sig64 = NULL;
-    natsStatus      s;
+    natsStatus          s;
+    unsigned char       *sig    = NULL;
+    int                 sigLen  = 0;
+    unsigned char       *ref    = NULL;
+    int                 refLen  = 0;
+    char                *sig64  = NULL;
+    const char          *edSeed = "SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY";
+    const unsigned char *msg    = (const unsigned char*) "message";
+    const char          *pqSeed = "SUPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KR2";
+    int                 pqSigLen = natsCrypto_MLDSASignatureLen(natsMLDSA_44);
 
     test("nats_Sign invalid param 1: ");
     s = nats_Sign(NULL, "nonce", &sig, &sigLen);
@@ -5895,20 +6023,37 @@ void test_natsSign(void)
     nats_clearLastError();
 
     test("Sign ok: ");
-    s = nats_Sign(
-        "SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY",
-        "nonce", &sig, &sigLen);
-    IFOK(s, nats_Base64RawURL_EncodeString((const unsigned char*) sig, sigLen, &sig64));
+    s = nats_Sign(edSeed, "nonce", &ref, &refLen);
+    IFOK(s, nats_Base64RawURL_EncodeString((const unsigned char*) ref, refLen, &sig64));
     testCond((s == NATS_OK)
-        && (sig != NULL)
+        && (ref != NULL)
         && (sig64 != NULL)
-        && (sigLen == NATS_CRYPTO_SIGN_BYTES)
-        && (memcmp((void*) sig64,
-                   (void*) "AVfpO7Pw3rc56hoO1OJcFxXUCfBmO2qouchBchSlL45Fuur9zS15UzytEI1QC5wwVG7uiHIdqyfmOS6uPrwqCg",
-                   NATS_CRYPTO_SIGN_BYTES) == 0));
-
-    free(sig);
+        && (refLen == NATS_CRYPTO_SIGN_BYTES)
+        && (strcmp(sig64,
+                   "AVfpO7Pw3rc56hoO1OJcFxXUCfBmO2qouchBchSlL45Fuur9zS15UzytEI1QC5wwVG7uiHIdqyfmOS6uPrwqCg") == 0));
     free(sig64);
+
+    free(ref);
+
+    if (!natsCrypto_MLDSAAvailable())
+    {
+        test("Post-quantum seed without support: ");
+        s = nats_Sign(pqSeed, (const char*) msg, &sig, &sigLen);
+        testCond((s == NATS_ILLEGAL_STATE)
+                    && (sig == NULL)
+                    && (strstr(nats_GetLastError(NULL), NATS_CRYPTO_NO_PQ_SUPPORT_ERR) != NULL));
+        nats_clearLastError();
+        return;
+    }
+
+    test("nats_Sign with a post-quantum seed uses the client context: ");
+    s = nats_Sign(pqSeed, (const char*) msg, &sig, &sigLen);
+    testCond((s == NATS_OK)
+                && (sigLen == pqSigLen)
+                && _pqSigVerifies(pqSeed, (const unsigned char*) NKEYS_CLIENT_NONCE_CONTEXT,
+                                  (int) sizeof(NKEYS_CLIENT_NONCE_CONTEXT) - 1, msg, 7, sig, sigLen)
+                && !_pqSigVerifies(pqSeed, NULL, 0, msg, 7, sig, sigLen));
+    free(sig);
 }
 
 static void
@@ -21784,6 +21929,9 @@ void test_ConnSign(void)
     const char          *ucfn   = "user.creds";
     FILE                *f      = NULL;
     unsigned char       sig[64];
+    const char          *pqSeed = "SUPQ2ABAEERCGJBFEYTSQKJKFMWC2LRPGAYTEMZUGU3DOOBZHI5TYPJ6H6KR2";
+    const unsigned char *nonce  = (const unsigned char*) "nonce";
+    char                pqCreds[256];
     const unsigned char expected[] = {
             155, 157,   8, 183,  93, 154,  78,   7,
             219,  39,  11,  16, 134, 231,  46, 142,
@@ -21843,6 +21991,38 @@ void test_ConnSign(void)
     testCond((s == NATS_OK)
                 && (sig != NULL)
                 && (memcmp((void*) sig, expected, sizeof(expected)) == 0));
+
+    natsConnection_Destroy(nc);
+    nc = NULL;
+    natsOptions_Destroy(opts);
+    opts = NULL;
+
+    test("Post-quantum credentials: ");
+    snprintf(pqCreds, sizeof(pqCreds),
+             "-----BEGIN NATS USER JWT-----\neyJ0eXAiOiJKV1QifQ.e30.c2ln\n-----END NATS USER JWT-----\n\n"
+             "-----BEGIN USER NKEY SEED-----\n%s\n-----END USER NKEY SEED-----\n", pqSeed);
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetUserCredentialsFromMemory(opts, pqCreds));
+    IFOK(s, natsConnection_Connect(&nc, opts));
+    if (natsCrypto_MLDSAAvailable())
+    {
+        testCond(s == NATS_OK);
+
+        test("Post-quantum key does not fit in 64 bytes: ");
+        memset(sig, 0xAB, sizeof(sig));
+        s = natsConnection_Sign(nc, nonce, 5, sig);
+        testCond((s == NATS_INSUFFICIENT_BUFFER)
+                    && (strstr(nats_GetLastError(NULL), "does not fit in 64 bytes") != NULL)
+                    && (sig[0] == 0xAB) && (sig[63] == 0xAB));
+        nats_clearLastError();
+    }
+    else
+    {
+        // Signing the nonce fails.
+        testCond((s == NATS_ILLEGAL_STATE)
+                    && (strstr(nats_GetLastError(NULL), NATS_CRYPTO_NO_PQ_SUPPORT_ERR) != NULL));
+        nats_clearLastError();
+    }
 
     natsConnection_Destroy(nc);
     natsOptions_Destroy(opts);

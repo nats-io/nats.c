@@ -20,6 +20,7 @@
 
 #define NATS_CRYPTO_SECRET_BYTES    64
 #define NATS_CRYPTO_SIGN_BYTES      64
+#define NATS_CRYPTO_PUBLIC_BYTES    32
 
 natsStatus
 natsCrypto_Init(void);
@@ -28,6 +29,11 @@ natsStatus
 natsCrypto_Sign(const unsigned char *seed,
                 const unsigned char *input, int inputLen,
                 unsigned char signature[NATS_CRYPTO_SIGN_BYTES]);
+
+// Derives the Ed25519 public key from the seed.
+natsStatus
+natsCrypto_PublicKey(const unsigned char *seed,
+                     unsigned char pubKey[NATS_CRYPTO_PUBLIC_BYTES]);
 
 void
 natsCrypto_Clear(void *mem, int memLen);

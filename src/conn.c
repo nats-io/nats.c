@@ -4916,6 +4916,20 @@ natsConn_signatureHandler(char **customErrTxt, unsigned char **psig, int *sigLen
     return NATS_UPDATE_ERR_STACK(s);
 }
 
+natsStatus
+natsConn_seedFilePublicKey(const char *seedFile, char **pubKey)
+{
+    natsStatus  s;
+    char        *encodedSeed = NULL;
+
+    s = _getJwtOrSeed(&encodedSeed, seedFile, true, 0);
+    IFOK(s, natsKeys_PublicKey(encodedSeed, pubKey));
+
+    _freeSeed(encodedSeed);
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
 static natsStatus
 _getUserCreds(natsConnection *nc, userCreds **uc)
 {

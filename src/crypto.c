@@ -36,6 +36,17 @@ natsCrypto_Sign(const unsigned char *seed,
     return NATS_OK;
 }
 
+natsStatus
+natsCrypto_PublicKey(const unsigned char *seed,
+                     unsigned char pubKey[NATS_CRYPTO_PUBLIC_BYTES])
+{
+    unsigned char sk[crypto_sign_SECRETKEYBYTES];
+
+    crypto_sign_seed_keypair(pubKey, sk, seed);
+    sodium_memzero(sk, crypto_sign_SECRETKEYBYTES);
+    return NATS_OK;
+}
+
 void
 natsCrypto_Clear(void *mem, int memLen)
 {
@@ -508,6 +519,19 @@ natsCrypto_Sign(const unsigned char *seed,
     secure_memzero((void*) sm, NATS_CRYPTO_SIGN_BYTES);
     secure_memzero((void*) sk, sizeof(sk));
     NATS_FREE(sm);
+    return NATS_OK;
+}
+
+natsStatus
+natsCrypto_PublicKey(const unsigned char *seed,
+                     unsigned char pubKey[NATS_CRYPTO_PUBLIC_BYTES])
+{
+    unsigned char sk[NATS_CRYPTO_SECRET_BYTES];
+
+    newKeyFromSeed(seed, sk);
+    // The secret key is the seed followed by the public key.
+    memcpy(pubKey, sk + NATS_CRYPTO_SECRET_BYTES - NATS_CRYPTO_PUBLIC_BYTES, NATS_CRYPTO_PUBLIC_BYTES);
+    secure_memzero((void*) sk, sizeof(sk));
     return NATS_OK;
 }
 

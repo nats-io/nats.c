@@ -2446,7 +2446,8 @@ typedef natsStatus (*natsUserJWTHandler)(
  * context `NATS client auth nonce v1` (those 25 bytes, without a terminating NUL);
  * an Ed25519 key signs it with no context. #nats_Sign applies this rule, as do
  * the handlers that the library sets for #natsOptions_SetUserCredentialsFromFiles,
- * #natsOptions_SetUserCredentialsFromMemory and #natsOptions_SetNKeyFromSeed.
+ * #natsOptions_SetUserCredentialsFromMemory, #natsOptions_SetNKeyFromSeed and
+ * #natsOptions_SetNKeyFromSeedFile.
  *
  * \warning There may be repeated invocations of this handler for a given connection
  * so it is crucial to always return a copy of the signature, since again,
@@ -4501,6 +4502,7 @@ natsOptions_SetNKey(natsOptions             *opts,
  * with this one.
  *
  * @see natsSignatureHandler
+ * @see natsOptions_SetNKeyFromSeedFile()
  *
  * @param opts the pointer to the #natsOptions object.
  * @param pubKey the user NKey public key. For a post-quantum key, this is the
@@ -4511,6 +4513,36 @@ NATS_EXTERN natsStatus
 natsOptions_SetNKeyFromSeed(natsOptions *opts,
                             const char  *pubKey,
                             const char  *seedFile);
+
+/** \brief Sets the NKey seed file, and derives the public key from it.
+ *
+ * Same as #natsOptions_SetNKeyFromSeed, except that the public key is derived
+ * from the seed when this function is called. Works with Ed25519 and
+ * post-quantum (ML-DSA) user seeds (`SU...`).
+ *
+ * The file is read when this function is called, which fails if the file
+ * cannot be read or holds no valid user seed, or with #NATS_ILLEGAL_STATE for
+ * a post-quantum seed when post-quantum support is not available. It is read
+ * again on each connect and reconnect to sign the server nonce, so it must
+ * stay in place and keep the same seed.
+ *
+ * Passing `NULL` or an empty string clears the NKey option, along with any user
+ * credentials and signature handler set by the other credentials options.
+ *
+ * \note natsOptions_SetNKeyFromSeedFile() and natsOptions_SetUserCredentialsCallbacks()
+ * or natsOptions_SetUserCredentialsFromFiles() are mutually exclusive.
+ * Calling this function will remove the user JWT callback and replace the
+ * signature handler, that was set with one of the user credentials options,
+ * with this one.
+ *
+ * @see natsOptions_SetNKeyFromSeed()
+ *
+ * @param opts the pointer to the #natsOptions object.
+ * @param seedFile the name of the file containing the user NKey seed.
+ */
+NATS_EXTERN natsStatus
+natsOptions_SetNKeyFromSeedFile(natsOptions *opts,
+                                const char  *seedFile);
 
 /** \brief Sets the write deadline.
  *
@@ -5963,8 +5995,9 @@ natsConnection_DrainTimeout(natsConnection *nc, int64_t timeout);
 /** \brief Signs any 'message' using the connection's user credentials.
  *
  * The connection must have been created with options set by
- * #natsOptions_SetUserCredentialsFromFiles, #natsOptions_SetUserCredentialsFromMemory
- * or #natsOptions_SetNKeyFromSeed; otherwise this returns #NATS_ERR.
+ * #natsOptions_SetUserCredentialsFromFiles, #natsOptions_SetUserCredentialsFromMemory,
+ * #natsOptions_SetNKeyFromSeed or #natsOptions_SetNKeyFromSeedFile; otherwise
+ * this returns #NATS_ERR.
  *
  * This call will sign the given message with the private key extracted through
  * the user credentials file(s).
@@ -5990,8 +6023,8 @@ natsConnection_Sign(natsConnection *nc,
  *
  * Same as #nats_SignWithContext, with the private key of the user credentials
  * set by #natsOptions_SetUserCredentialsFromFiles,
- * #natsOptions_SetUserCredentialsFromMemory or #natsOptions_SetNKeyFromSeed;
- * without them, this returns #NATS_ERR.
+ * #natsOptions_SetUserCredentialsFromMemory, #natsOptions_SetNKeyFromSeed or
+ * #natsOptions_SetNKeyFromSeedFile; without them, this returns #NATS_ERR.
  *
  * Unlike #natsConnection_Sign, a `messageLen` of 0 signs an empty message.
  *

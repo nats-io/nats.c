@@ -149,6 +149,11 @@ natsConn_userCreds(char **userJWT, char **customErrTxt, void *closure);
 natsStatus
 natsConn_signatureHandler(char **customErrTxt, unsigned char **sig, int *sigLen, const char *nonce, void *closure);
 
+// Derives the public key of the nkey seed in `seedFile`, into an allocated
+// string that the caller frees.
+natsStatus
+natsConn_seedFilePublicKey(const char *seedFile, char **pubKey);
+
 int64_t
 natsConn_getNewSID(natsConnection *nc);
 

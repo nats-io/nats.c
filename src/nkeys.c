@@ -247,6 +247,56 @@ natsKeys_SignNonce(const char *encodedSeed, const char *nonce, unsigned char **s
     return NATS_UPDATE_ERR_STACK(s);
 }
 
+natsStatus
+natsKeys_PublicKey(const char *encodedSeed, char **pubKey)
+{
+    natsStatus      s;
+    natsKeySeed     seed;
+    unsigned char   raw[NKEYS_PQ_PUBKEY_HDR + NATS_CRYPTO_MLDSA_MAX_PUBKEY_BYTES + 2];
+    int             len = 0;
+    uint16_t        crc;
+
+    if (pubKey == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    *pubKey = NULL;
+
+    s = natsKeys_DecodeSeed(encodedSeed, &seed);
+    if (s != NATS_OK)
+        return NATS_UPDATE_ERR_STACK(s);
+
+    memcpy(raw, seed.pubHdr, seed.pubHdrLen);
+    switch (seed.alg)
+    {
+        case natsKeyAlg_Ed25519:
+            s = natsCrypto_PublicKey(seed.seed, raw + seed.pubHdrLen);
+            len = NATS_CRYPTO_PUBLIC_BYTES;
+            break;
+        case natsKeyAlg_X25519:
+        case natsKeyAlg_XWingMLDSA44:
+            s = nats_setError(NATS_ERR, "%s", NKEYS_CURVE_SEED_CANNOT_SIGN);
+            break;
+        case natsKeyAlg_MLDSA44:
+        case natsKeyAlg_MLDSA65:
+        case natsKeyAlg_MLDSA87:
+            s = natsCrypto_MLDSAPublicKey(natsKeys_MLDSAParam(seed.alg), seed.seed,
+                                          raw + seed.pubHdrLen,
+                                          NATS_CRYPTO_MLDSA_MAX_PUBKEY_BYTES, &len);
+            break;
+    }
+    len += seed.pubHdrLen;
+    natsCrypto_Clear((void*) &seed, (int) sizeof(seed));
+
+    if (s == NATS_OK)
+    {
+        crc = nats_CRC16_Compute(raw, len);
+        raw[len++] = (unsigned char) crc;
+        raw[len++] = (unsigned char) (crc >> 8);
+        s = nats_Base32_EncodeString(raw, len, pubKey);
+    }
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
 static natsStatus
 _checkSignArgs(const char *encodedSeed, unsigned char **signature, int *signatureLength)
 {

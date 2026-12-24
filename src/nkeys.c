@@ -273,3 +273,20 @@ nats_Sign(const char    *encodedSeed,
     IFOK(s, natsKeys_SignNonce(encodedSeed, input, signature, signatureLength));
     return NATS_UPDATE_ERR_STACK(s);
 }
+
+natsStatus
+nats_SignWithContext(const char             *encodedSeed,
+                     const unsigned char    *context,
+                     int                    contextLen,
+                     const unsigned char    *input,
+                     int                    inputLen,
+                     unsigned char          **signature,
+                     int                    *signatureLength)
+{
+    natsStatus s;
+
+    s = _checkSignArgs(encodedSeed, signature, signatureLength);
+    IFOK(s, natsKeys_SignAlloc(encodedSeed, context, contextLen, input, inputLen,
+                               signature, signatureLength));
+    return NATS_UPDATE_ERR_STACK(s);
+}

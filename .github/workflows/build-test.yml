@@ -146,7 +146,14 @@ jobs:
         run: |
           mkdir -p build
           cd build
-          cmake .. ${{ steps.cmake-flags.outputs.flags }}
+          cmake .. ${{ steps.cmake-flags.outputs.flags }} | tee cmake.log
+          # Fail if the runner's OpenSSL silently adds or drops post-quantum nkeys. They need
+          # TLS and OpenSSL 3.5 or later; Ubuntu 22.04 and 24.04 ship OpenSSL 3.0.
+          pq=enabled
+          if [[ "${{ inputs.tls }}" != "TLS" || "${{ inputs.ubuntu_version }}" == 2[24].04 ]]; then
+            pq=disabled
+          fi
+          grep -q "Post-quantum nkeys: $pq" cmake.log
           make rebuild_cache && make
 
       # testing

@@ -1,4 +1,4 @@
-// Copyright 2019 The NATS Authors
+// Copyright 2019-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -70,7 +70,7 @@ _decodeSeed(const char *seed, char *raw, int rawMax)
 
     s = nats_Base32_DecodeString(seed, raw, rawMax, &rawLen);
     if (s != NATS_OK)
-        return NATS_UPDATE_ERR_STACK(s);
+        return nats_setError(NATS_ERR, "%s", NKEYS_INVALID_ENCODED_KEY);
 
     if (rawLen < 4)
         return nats_setError(NATS_ERR, "%s", NKEYS_INVALID_ENCODED_KEY);

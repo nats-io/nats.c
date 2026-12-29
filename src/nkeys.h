@@ -61,7 +61,8 @@ bool
 natsKeys_IsPQSeed(const char *encodedSeed);
 
 // Decodes a classical or post-quantum seed string strictly: canonical base32,
-// exact length, CRC and header. Clear `seed` with natsCrypto_Clear after use.
+// exact length, CRC and header. `encodedSeed` must be a non-NULL C string.
+// Clear `seed` with natsCrypto_Clear after use.
 natsStatus
 natsKeys_DecodeSeed(const char *encodedSeed, natsKeySeed *seed);
 

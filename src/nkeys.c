@@ -78,6 +78,14 @@ _decodePQSeedHeader(const char *encodedSeed, const unsigned char *raw, natsKeyAl
     return NATS_OK;
 }
 
+// A post-quantum seed starts with S<Role>PQ, for example "SUPQ":
+//   [0] 'S', the seed prefix
+//   [1] the role: 'O', 'A', 'U', 'N', 'C' or 'X' (curve)
+//   [2] 'P'
+//   [3] 'Q'
+// Only "PQ" is matched here; natsKeys_DecodeSeed validates 'S' and the role.
+// The checks run in order and stop at the first mismatch, so a short string is
+// not over-read.
 bool
 natsKeys_IsPQSeed(const char *encodedSeed)
 {
@@ -139,7 +147,7 @@ natsKeys_DecodeSeed(const char *encodedSeed, natsKeySeed *seed)
             seed->pubHdr[i] = (unsigned char) ((raw[i] << 5) | (raw[i+1] >> 3));
     }
     natsCrypto_Clear((void*) raw, (int) sizeof(raw));
-    return s;
+    return NATS_UPDATE_ERR_STACK(s);
 }
 
 natsMLDSAParam

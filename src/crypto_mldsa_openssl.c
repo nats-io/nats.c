@@ -67,7 +67,7 @@ _newKey(natsMLDSAParam param, int selection, const char *paramName,
         s = _sslError("unable to create key for", param);
     }
     EVP_PKEY_CTX_free(pctx);
-    return s;
+    return NATS_UPDATE_ERR_STACK(s);
 }
 
 // Initializes a one-shot sign or verify with `pkey` under `context`.
@@ -80,6 +80,7 @@ _startDigest(natsMLDSAParam param, EVP_PKEY *pkey, bool forSign,
     int         n   = 0;
     int         rc;
     OSSL_PARAM  params[3];
+    EVP_MD_CTX *ctx = NULL;
 
     if (contextLen > 0)
         params[n++] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING,
@@ -88,17 +89,21 @@ _startDigest(natsMLDSAParam param, EVP_PKEY *pkey, bool forSign,
         params[n++] = OSSL_PARAM_construct_int(OSSL_SIGNATURE_PARAM_DETERMINISTIC, &det);
     params[n] = OSSL_PARAM_construct_end();
 
-    *mctx = EVP_MD_CTX_new();
-    if (*mctx == NULL)
+    ctx = EVP_MD_CTX_new();
+    if (ctx == NULL)
         return nats_setDefaultError(NATS_NO_MEMORY);
 
     if (forSign)
-        rc = EVP_DigestSignInit_ex(*mctx, NULL, NULL, NULL, NULL, pkey, params);
+        rc = EVP_DigestSignInit_ex(ctx, NULL, NULL, NULL, NULL, pkey, params);
     else
-        rc = EVP_DigestVerifyInit_ex(*mctx, NULL, NULL, NULL, NULL, pkey, params);
+        rc = EVP_DigestVerifyInit_ex(ctx, NULL, NULL, NULL, NULL, pkey, params);
     if (rc <= 0)
+    {
+        EVP_MD_CTX_free(ctx);
         return _sslError((forSign ? "unable to start signing with" : "unable to start verifying with"), param);
+    }
 
+    *mctx = ctx;
     return NATS_OK;
 }
 

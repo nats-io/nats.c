@@ -87,7 +87,7 @@ natsCrypto_CheckContext(const unsigned char *context, int contextLen)
     if ((s == NATS_OK) && (contextLen > NATS_CRYPTO_MAX_CONTEXT_BYTES))
         s = nats_setError(NATS_INVALID_ARG, "signature context is %d bytes, the maximum is %d",
                           contextLen, NATS_CRYPTO_MAX_CONTEXT_BYTES);
-    return s;
+    return NATS_UPDATE_ERR_STACK(s);
 }
 
 natsStatus

@@ -22019,10 +22019,9 @@ void test_ConnectErrHint(void)
     natsOptions         *opts   = NULL;
     natsConnection      *nc     = NULL;
     natsThread          *t      = NULL;
-    char                bigKey[5000];
-    const char          *smallKey = "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4";
+    const char          *key      = "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4";
     const char          *authHint = "post-quantum key: the server needs post-quantum support";
-    const char          *sizeHint = "max_connect_line is too small";
+    const char          *sizeHint = "is over the server's limit";
     const char          *lastErr;
     struct threadArg    arg;
     int                 i;
@@ -22030,26 +22029,21 @@ void test_ConnectErrHint(void)
     {
         const char  *name;
         int         sigLen;
-        const char  *key;
         const char  *serverErr;
         natsStatus  expectedStatus;
         const char  *hint;
 
     } cases[] = {
-        {"Post-quantum key, Authorization Violation: ", 2420, smallKey, "Authorization Violation", NATS_CONNECTION_AUTH_FAILED, authHint},
-        {"Ed25519 key, Authorization Violation: ", 64, smallKey, "Authorization Violation", NATS_CONNECTION_AUTH_FAILED, NULL},
-        {"Big CONNECT, control line exceeded: ", 64, bigKey, "maximum control line exceeded", NATS_ERR, sizeHint},
-        {"Small CONNECT, control line exceeded: ", 2420, smallKey, "maximum control line exceeded", NATS_ERR, NULL},
+        {"Post-quantum key, Authorization Violation: ", 2420, "Authorization Violation", NATS_CONNECTION_AUTH_FAILED, authHint},
+        {"Ed25519 key, Authorization Violation: ", 64, "Authorization Violation", NATS_CONNECTION_AUTH_FAILED, NULL},
+        {"Control line exceeded: ", 64, "maximum control line exceeded", NATS_ERR, sizeHint},
     };
-
-    memset(bigKey, 'U', sizeof(bigKey) - 1);
-    bigKey[sizeof(bigKey) - 1] = '\0';
 
     for (i = 0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++)
     {
         s = _createDefaultThreadArgsForCbTests(&arg);
         IFOK(s, natsOptions_Create(&opts));
-        IFOK(s, natsOptions_SetNKey(opts, cases[i].key, _fakeSigHandler, (void*) &cases[i].sigLen));
+        IFOK(s, natsOptions_SetNKey(opts, key, _fakeSigHandler, (void*) &cases[i].sigLen));
         if (s == NATS_OK)
         {
             arg.status = NATS_ERR;

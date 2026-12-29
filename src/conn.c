@@ -2140,9 +2140,9 @@ _readProto(natsConnection *nc, natsBuffer **proto)
     return NATS_OK;
 }
 
-// Adds a hint to the server's error when the CONNECT may have failed because
-// of a post-quantum key or its size. The size hint does not depend on the key:
-// an Ed25519 user under a post-quantum account also sends a big CONNECT.
+// Adds a hint to the server's error when it refused a post-quantum signature,
+// or a CONNECT over its (configurable) size limit. The size hint does not depend
+// on the key: an Ed25519 user under a post-quantum account also sends a big CONNECT.
 static void
 _addConnectErrHint(char *err, size_t errSize, bool pqSig, const char *connectProto)
 {
@@ -2156,11 +2156,11 @@ _addConnectErrHint(char *err, size_t errSize, bool pqSig, const char *connectPro
                           " and a custom signature handler must sign the nonce under"
                           " the context '" NKEYS_CLIENT_NONCE_CONTEXT "')");
     }
-    else if ((connectLen > SERVER_MAX_CONTROL_LINE) && (nats_strcasestr(err, MAX_CONTROL_LINE_ERR) != NULL))
+    else if (nats_strcasestr(err, MAX_CONTROL_LINE_ERR) != NULL)
     {
         snprintf_truncate(err + len, errSize - len,
-                          " (CONNECT of %d bytes: the server's max_connect_line is too small,"
-                          " or the server has no post-quantum support)",
+                          " (CONNECT of %d bytes is over the server's limit: check max_connect_line"
+                          " and max_control_line; post-quantum keys also need server support)",
                           connectLen);
     }
 }

@@ -83,13 +83,13 @@ _decodePQSeedHeader(const char *encodedSeed, const unsigned char *raw, natsKeyAl
 //   [1] the role: 'O', 'A', 'U', 'N', 'C' or 'X' (curve)
 //   [2] 'P'
 //   [3] 'Q'
-// Only "PQ" is matched here; natsKeys_DecodeSeed validates 'S' and the role.
+// 'S' and "PQ" are matched here; natsKeys_DecodeSeed validates the role.
 // The checks run in order and stop at the first mismatch, so a short string is
 // not over-read.
 bool
 natsKeys_IsPQSeed(const char *encodedSeed)
 {
-    return ((encodedSeed != NULL) && (encodedSeed[0] != '\0') && (encodedSeed[1] != '\0')
+    return ((encodedSeed != NULL) && (encodedSeed[0] == 'S') && (encodedSeed[1] != '\0')
             && (encodedSeed[2] == 'P') && (encodedSeed[3] == 'Q'));
 }
 

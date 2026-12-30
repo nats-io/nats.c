@@ -54,6 +54,8 @@ extern const int64_t    jsDefaultRequestWait;
 #define jsNatsScheduleRollupHdr        "Nats-Schedule-Rollup"
 #define jsNatsSchedulerHdr             "Nats-Scheduler"
 #define jsNatsScheduleNextHdr          "Nats-Schedule-Next"
+#define jsNumPendingHdr                "Nats-Num-Pending"
+#define jsUpToSequenceHdr              "Nats-UpTo-Sequence"
 
 #define jsErrStreamNameRequired             "stream name is required"
 #define jsErrConsumerNameRequired           "consumer name is required"

@@ -15,6 +15,7 @@
 #include "mem.h"
 #include "util.h"
 #include "js.h"
+#include "conn.h"
 
 typedef enum
 {
@@ -2271,6 +2272,38 @@ jsDirectGetMsgOptions_Init(jsDirectGetMsgOptions *opts)
     return NATS_OK;
 }
 
+// Gets the value of a header that the server adds to a direct get response.
+// The server appends its headers to the ones stored with the message, which may
+// already have the same keys (for instance if the message was republished from
+// another stream), so the server's value is the last one.
+static natsStatus
+_getDirectGetHeader(natsMsg *msg, const char *key, const char **val)
+{
+    natsHeaderValue *v = NULL;
+    natsStatus      s  = natsMsgHeader_Get(msg, key, val);
+
+    if (s != NATS_OK)
+        return s;
+
+    for (v=natsStrHash_Get(msg->headers, (char*) key); v != NULL; v = v->next)
+        *val = (const char*) v->value;
+
+    return NATS_OK;
+}
+
+// Returns true, and the status code in `val`, if this direct get response is a
+// status and not a stored message. A stored message can be empty and have its own
+// "Status" header, but it always has the stream name, which a status never has.
+static bool
+_isDirectGetStatus(natsMsg *msg, const char **val)
+{
+    const char *stream = NULL;
+
+    return (natsMsg_GetDataLength(msg) == 0)
+            && (natsMsgHeader_Get(msg, STATUS_HDR, val) == NATS_OK)
+            && (natsMsgHeader_Get(msg, JSStream, &stream) != NATS_OK);
+}
+
 natsStatus
 js_directGetMsgToJSMsg(natsMsg *msg)
 {
@@ -2284,8 +2317,7 @@ js_directGetMsgToJSMsg(natsMsg *msg)
 
     // If the server returns an error (not found/bad request), we would receive
     // an empty body message with the Status header. Check for that.
-    if ((natsMsg_GetDataLength(msg) == 0)
-        && (natsMsgHeader_Get(msg, STATUS_HDR, &val) == NATS_OK))
+    if (_isDirectGetStatus(msg, &val))
     {
         if (strcmp(val, HDR_STATUS_NOT_FOUND_404) == 0)
             return nats_setDefaultError(NATS_NOT_FOUND);
@@ -2296,24 +2328,24 @@ js_directGetMsgToJSMsg(natsMsg *msg)
         }
     }
 
-    s = natsMsgHeader_Get(msg, JSStream, &val);
+    s = _getDirectGetHeader(msg, JSStream, &val);
     if ((s != NATS_OK) || nats_IsStringEmpty(val))
         return nats_setError(NATS_ERR, "missing stream name '%s'", NATS_SAFE_STR(val));
 
     val = NULL;
-    s = natsMsgHeader_Get(msg, JSSequence, &val);
+    s = _getDirectGetHeader(msg, JSSequence, &val);
     if ((s != NATS_OK) || ((seq = nats_ParseInt64(val, (int) strlen(val))) == -1))
         return nats_setError(NATS_ERR, "missing or invalid sequence '%s'", NATS_SAFE_STR(val));
 
     val = NULL;
-    s = natsMsgHeader_Get(msg, JSTimeStamp, &val);
+    s = _getDirectGetHeader(msg, JSTimeStamp, &val);
     if ((s == NATS_OK) && !nats_IsStringEmpty(val))
         s = nats_parseTime((char*) val, &tm);
     if ((s != NATS_OK) || (tm == 0))
         return nats_setError(NATS_ERR, "missing or invalid timestamp '%s'", NATS_SAFE_STR(val));
 
     val = NULL;
-    s = natsMsgHeader_Get(msg, JSSubject, &val);
+    s = _getDirectGetHeader(msg, JSSubject, &val);
     if ((s != NATS_OK) || nats_IsStringEmpty(val))
         return nats_setError(NATS_ERR, "missing or invalid subject '%s'", NATS_SAFE_STR(val));
 
@@ -2342,6 +2374,301 @@ js_DirectGetMsg(natsMsg **msg, jsCtx *js, const char *stream, jsOptions *opts, j
     req.nextBySubject = dgOpts->NextBySubject;
 
     s = js_getStreamMsg(msg, js, stream, opts, &req, NULL);
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
+jsDirectGetLastMsgsOptions_Init(jsDirectGetLastMsgsOptions *opts)
+{
+    if (opts == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    memset(opts, 0, sizeof(jsDirectGetLastMsgsOptions));
+    return NATS_OK;
+}
+
+void
+jsDirectGetLastMsgsResult_Destroy(jsDirectGetLastMsgsResult *result)
+{
+    if (result == NULL)
+        return;
+
+    natsMsgList_Destroy(&(result->Msgs));
+    memset(result, 0, sizeof(jsDirectGetLastMsgsResult));
+}
+
+// Appends `str` as a JSON string, including the quotes.
+static natsStatus
+_marshalEscapedString(natsBuffer *buf, const char *str)
+{
+    natsStatus  s = natsBuf_AppendByte(buf, '"');
+    const char  *p;
+
+    for (p=str; (s == NATS_OK) && (*p != '\0'); p++)
+    {
+        unsigned char c = (unsigned char) *p;
+
+        if ((c == '"') || (c == '\\'))
+        {
+            s = natsBuf_AppendByte(buf, '\\');
+            IFOK(s, natsBuf_AppendByte(buf, *p));
+        }
+        else if (c < 0x20)
+        {
+            char esc[8];
+
+            snprintf(esc, sizeof(esc), "\\u%04x", c);
+            s = natsBuf_Append(buf, esc, -1);
+        }
+        else
+            s = natsBuf_AppendByte(buf, *p);
+    }
+    IFOK(s, natsBuf_AppendByte(buf, '"'));
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+static natsStatus
+_marshalDirectGetLastMsgsReq(natsBuffer *buf, jsDirectGetLastMsgsOptions *dgOpts)
+{
+    natsStatus  s = natsBuf_Append(buf, "{\"multi_last\":[", -1);
+    int         i;
+
+    for (i=0; (s == NATS_OK) && (i < dgOpts->SubjectsLen); i++)
+    {
+        if (i > 0)
+            s = natsBuf_AppendByte(buf, ',');
+        IFOK(s, _marshalEscapedString(buf, dgOpts->Subjects[i]));
+    }
+    IFOK(s, natsBuf_AppendByte(buf, ']'));
+    if ((s == NATS_OK) && (dgOpts->Batch > 0))
+        s = nats_marshalLong(buf, true, "batch", dgOpts->Batch);
+    if ((s == NATS_OK) && (dgOpts->MaxBytes > 0))
+        s = nats_marshalLong(buf, true, "max_bytes", dgOpts->MaxBytes);
+    if ((s == NATS_OK) && (dgOpts->Sequence > 0))
+        s = nats_marshalULong(buf, true, "seq", dgOpts->Sequence);
+    if ((s == NATS_OK) && (dgOpts->UpToSequence > 0))
+        s = nats_marshalULong(buf, true, "up_to_seq", dgOpts->UpToSequence);
+    if ((s == NATS_OK) && (dgOpts->UpToTime > 0))
+        s = nats_marshalTimeUTC(buf, true, "up_to_time", dgOpts->UpToTime);
+    IFOK(s, natsBuf_AppendByte(buf, '}'));
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+static natsStatus
+_getDirectGetULongHeader(natsMsg *msg, const char *key, uint64_t *res)
+{
+    const char  *val = NULL;
+    int64_t     v    = -1;
+
+    if (_getDirectGetHeader(msg, key, &val) == NATS_OK)
+        v = nats_ParseInt64(val, (int) strlen(val));
+    if (v < 0)
+        return nats_setError(NATS_ERR, "missing or invalid header '%s': '%s'", key, NATS_SAFE_STR(val));
+
+    *res = (uint64_t) v;
+    return NATS_OK;
+}
+
+// Each response has the sequence of the one sent before it. Use that to make sure
+// that none was lost, for instance because of a reconnect.
+static natsStatus
+_checkDirectGetLastSeq(natsMsg *msg, uint64_t expected)
+{
+    uint64_t    seq = 0;
+    natsStatus  s   = _getDirectGetULongHeader(msg, JSLastSequence, &seq);
+
+    if ((s == NATS_OK) && (seq != expected))
+    {
+        s = nats_setError(NATS_ERR,
+                          "incomplete direct get response: expected last sequence %" PRIu64 ", got %" PRIu64,
+                          expected, seq);
+    }
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+// Processes the status that ends the response.
+static natsStatus
+_processDirectGetLastMsgsStatus(jsDirectGetLastMsgsResult *res, natsMsg *msg, const char *code)
+{
+    natsStatus  s;
+    const char  *desc = NULL;
+
+    if (strcmp(code, HDR_STATUS_EOB_204) == 0)
+    {
+        s = _checkDirectGetLastSeq(msg, res->LastSequence);
+        IFOK(s, _getDirectGetULongHeader(msg, jsUpToSequenceHdr, &(res->UpToSequence)));
+        // Happens if all messages are below the requested starting sequence.
+        if ((s == NATS_OK) && (res->Msgs.Count == 0))
+            s = nats_setDefaultError(NATS_NOT_FOUND);
+
+        return NATS_UPDATE_ERR_STACK(s);
+    }
+
+    natsMsgHeader_Get(msg, DESCRIPTION_HDR, &desc);
+    desc = NATS_SAFE_STR(desc);
+
+    // The server also uses 404 when it failed to load one of the messages, which
+    // must not be mistaken for the absence of messages.
+    if ((strcmp(code, HDR_STATUS_NOT_FOUND_404) == 0)
+        && (res->Msgs.Count == 0)
+        && (strstr(desc, "Message Not Found") == NULL))
+    {
+        return nats_setDefaultError(NATS_NOT_FOUND);
+    }
+
+    s = (strcmp(code, HDR_STATUS_TIMEOUT_408) == 0 ? NATS_INVALID_ARG : NATS_ERR);
+    return nats_setError(s, "error getting messages: %s %s", code, desc);
+}
+
+// Converts the response and adds it to the list. On success, the list owns `msg`.
+static natsStatus
+_addDirectGetLastMsg(jsDirectGetLastMsgsResult *res, int *cap, natsMsg *msg)
+{
+    natsStatus s;
+
+    s = js_directGetMsgToJSMsg(msg);
+    IFOK(s, _checkDirectGetLastSeq(msg, res->LastSequence));
+    // Do not rely on the value in the final status: some servers (v2.11.6 for
+    // instance) report one less than the number of messages left out.
+    IFOK(s, _getDirectGetULongHeader(msg, jsNumPendingHdr, &(res->NumPending)));
+    if ((s == NATS_OK) && (res->Msgs.Count == *cap))
+    {
+        int     newCap = (*cap == 0 ? 16 : *cap * 2);
+        natsMsg **msgs = (natsMsg**) NATS_REALLOC(res->Msgs.Msgs, newCap * sizeof(natsMsg*));
+
+        if (msgs == NULL)
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        else
+        {
+            res->Msgs.Msgs = msgs;
+            *cap           = newCap;
+        }
+    }
+    if (s == NATS_OK)
+    {
+        res->Msgs.Msgs[res->Msgs.Count++] = msg;
+        res->LastSequence = natsMsg_GetSequence(msg);
+    }
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+static natsStatus
+_receiveDirectGetLastMsgs(jsDirectGetLastMsgsResult *res, natsSubscription *sub, int64_t deadline)
+{
+    natsStatus  s    = NATS_OK;
+    bool        done = false;
+    int         cap  = 0;
+
+    while ((s == NATS_OK) && !done)
+    {
+        natsMsg     *msg    = NULL;
+        const char  *code   = NULL;
+        int64_t     timeout = deadline - nats_Now();
+
+        if (timeout <= 0)
+            return nats_setDefaultError(NATS_TIMEOUT);
+
+        s = natsSubscription_NextMsg(&msg, sub, timeout);
+        if (s != NATS_OK)
+            break;
+
+        if (_isDirectGetStatus(msg, &code))
+        {
+            s    = _processDirectGetLastMsgsStatus(res, msg, code);
+            done = true;
+        }
+        else
+        {
+            s = _addDirectGetLastMsg(res, &cap, msg);
+            if (s == NATS_OK)
+                msg = NULL;
+        }
+        natsMsg_Destroy(msg);
+    }
+
+    return NATS_UPDATE_ERR_STACK(s);
+}
+
+natsStatus
+js_DirectGetLastMsgs(jsDirectGetLastMsgsResult *result, jsCtx *js, const char *stream,
+                     jsOptions *opts, jsDirectGetLastMsgsOptions *dgOpts)
+{
+    natsStatus          s        = NATS_OK;
+    natsConnection      *nc      = NULL;
+    natsSubscription    *sub     = NULL;
+    natsInbox           *inbox   = NULL;
+    char                *subj    = NULL;
+    bool                freePfx  = false;
+    int64_t             deadline = 0;
+    char                buffer[256];
+    natsBuffer          buf      = NATS_EMPTY_BUFFER;
+    jsOptions           o;
+    int                 i;
+
+    if (result == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    memset(result, 0, sizeof(jsDirectGetLastMsgsResult));
+
+    if ((js == NULL) || (dgOpts == NULL))
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
+    if (nats_IsStringEmpty(stream))
+        return nats_setError(NATS_INVALID_ARG, "%s", jsErrStreamNameRequired);
+
+    if ((dgOpts->Subjects == NULL) || (dgOpts->SubjectsLen <= 0))
+        return nats_setError(NATS_INVALID_ARG, "%s", "at least one subject is required");
+
+    for (i=0; i<dgOpts->SubjectsLen; i++)
+    {
+        if (nats_IsStringEmpty(dgOpts->Subjects[i]))
+            return nats_setError(NATS_INVALID_ARG, "%s", "subjects cannot be NULL or empty");
+    }
+
+    if ((dgOpts->Batch < 0) || (dgOpts->MaxBytes < 0) || (dgOpts->UpToTime < 0))
+        return nats_setError(NATS_INVALID_ARG, "%s", "limits cannot be negative");
+
+    if ((dgOpts->UpToSequence > 0) && (dgOpts->UpToTime > 0))
+        return nats_setError(NATS_INVALID_ARG, "%s", "cannot have both an up to sequence and an up to time");
+
+    s = js_setOpts(&nc, &freePfx, js, opts, &o);
+    if (s == NATS_OK)
+    {
+        if (nats_asprintf(&subj, jsApiDirectMsgGetT, js_lenWithoutTrailingDot(o.Prefix), o.Prefix, stream) < 0)
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+
+        if (freePfx)
+            NATS_FREE((char*) o.Prefix);
+    }
+    IFOK(s, natsBuf_InitWithBackend(&buf, buffer, 0, sizeof(buffer)));
+    IFOK(s, _marshalDirectGetLastMsgsReq(&buf, dgOpts));
+    IFOK(s, natsConn_newInbox(nc, &inbox));
+    // The response has several messages, so it can't go through the connection's
+    // shared response subscription.
+    IFOK(s, natsConnection_SubscribeSync(&sub, nc, (const char*) inbox));
+    // The size of the response is bound by the request, so don't drop messages.
+    IFOK(s, natsSubscription_SetPendingLimits(sub, -1, -1));
+    if (s == NATS_OK)
+    {
+        deadline = nats_setTargetTime(o.Wait);
+        // Send the request
+        s = natsConnection_PublishRequest(nc, subj, (const char*) inbox,
+                                          natsBuf_Data(&buf), natsBuf_Len(&buf));
+    }
+    IFOK(s, _receiveDirectGetLastMsgs(result, sub, deadline));
+
+    if (s != NATS_OK)
+        jsDirectGetLastMsgsResult_Destroy(result);
+
+    natsSubscription_Destroy(sub);
+    natsInbox_Destroy(inbox);
+    natsBuf_Cleanup(&buf);
+    NATS_FREE(subj);
+
     return NATS_UPDATE_ERR_STACK(s);
 }
 

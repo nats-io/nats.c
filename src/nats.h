@@ -1341,6 +1341,45 @@ typedef struct jsDirectGetMsgOptions
 } jsDirectGetMsgOptions;
 
 /**
+ * Options for the js_DirectGetLastMsgs() call, which retrieves the last
+ * message of every subject that matches any of the given subjects.
+ *
+ * `UpToSequence` and `UpToTime` are mutually exclusive.
+ *
+ * @see jsDirectGetLastMsgsOptions_Init
+ * @see js_DirectGetLastMsgs
+ */
+typedef struct jsDirectGetLastMsgsOptions
+{
+        const char      **Subjects;             ///< Subjects to get the last message of, wildcards are allowed. Required.
+        int             SubjectsLen;            ///< Number of subjects in the `Subjects` array.
+        int             Batch;                  ///< Maximum number of messages to return, 0 for no limit.
+        int             MaxBytes;               ///< Stop after the message that reaches this number of bytes, 0 for the server's limit.
+        uint64_t        UpToSequence;           ///< Consider only messages up to (and including) this stream sequence, 0 for the last sequence of the stream.
+        int64_t         UpToTime;               ///< Consider only messages stored before this time, expressed in UTC as nanoseconds since epoch, 0 for no limit.
+        uint64_t        Sequence;               ///< Leave out the messages with a sequence lower than this one, 0 for none. Used to get the next page.
+
+} jsDirectGetLastMsgsOptions;
+
+/**
+ * The result of the js_DirectGetLastMsgs() call.
+ *
+ * Typically defined on the stack. Call #jsDirectGetLastMsgsResult_Destroy
+ * to release the messages.
+ *
+ * @see js_DirectGetLastMsgs
+ * @see jsDirectGetLastMsgsResult_Destroy
+ */
+typedef struct jsDirectGetLastMsgsResult
+{
+        natsMsgList     Msgs;                   ///< The messages, in ascending stream sequence order.
+        uint64_t        NumPending;             ///< Number of messages left out because of the `Batch` or `MaxBytes` limit.
+        uint64_t        LastSequence;           ///< Stream sequence of the last message in the list.
+        uint64_t        UpToSequence;           ///< Stream sequence up to which this result is valid.
+
+} jsDirectGetLastMsgsResult;
+
+/**
  * Options for the natsSubscription_FetchRequest() call, which is
  * similar to natsSubscription_Fetch() but gives more control in
  * the configuration of the fetch.
@@ -7608,6 +7647,106 @@ jsDirectGetMsgOptions_Init(jsDirectGetMsgOptions *opts);
  */
 NATS_EXTERN natsStatus
 js_DirectGetMsg(natsMsg **msg, jsCtx *js, const char *stream, jsOptions *opts, jsDirectGetMsgOptions *dgOpts);
+
+/** \brief Initializes a direct get last messages options structure.
+ *
+ * Use this before setting specific options and passing it to the
+ * #js_DirectGetLastMsgs API.
+ *
+ * @param opts the pointer to the #jsDirectGetLastMsgsOptions object.
+ */
+NATS_EXTERN natsStatus
+jsDirectGetLastMsgsOptions_Init(jsDirectGetLastMsgsOptions *opts);
+
+/** \brief Retrieves directly the last message of several subjects.
+ *
+ * With a single request, retrieves the last message of every subject that
+ * matches any of the subjects (possibly with wildcards) specified in the options.
+ * A subject matched more than once is returned only once. The stream must have
+ * been created with `AllowDirect`.
+ *
+ * The messages are returned in ascending stream sequence order. Use
+ * #natsMsg_GetSubject, #natsMsg_GetSequence and #natsMsg_GetTime to get the
+ * subject, sequence and time with which a message was stored.
+ *
+ * The call blocks until the whole response has been received. The `Wait` option
+ * of #jsOptions is the limit for the whole response, not for each message.
+ *
+ * If the `Batch` or `MaxBytes` option caused messages to be left out, the result's
+ * `NumPending` is greater than 0. To get the next page, repeat the call
+ * with the same subjects and limits, and:
+ *
+ * - `Sequence` set to the result's `LastSequence` plus 1
+ * - `UpToSequence` set to the result's `UpToSequence`
+ * - `UpToTime` set to 0
+ *
+ * \code{.unparsed}
+ * jsDirectGetLastMsgsOptions  o;
+ * jsDirectGetLastMsgsResult   res;
+ * const char                  *subjects[] = {"orders.*", "customers.new"};
+ *
+ * jsDirectGetLastMsgsOptions_Init(&o);
+ * o.Subjects    = subjects;
+ * o.SubjectsLen = 2;
+ *
+ * s = js_DirectGetLastMsgs(&res, js, "MY_STREAM", NULL, &o);
+ * if (s == NATS_OK)
+ * {
+ *     int i;
+ *
+ *     for (i=0; i<res.Msgs.Count; i++)
+ *         printf("%s\n", natsMsg_GetSubject(res.Msgs.Msgs[i]));
+ * }
+ * jsDirectGetLastMsgsResult_Destroy(&res);
+ * \endcode
+ *
+ * This call returns, among others:
+ *
+ * - `NATS_OK` if at least one message is returned.
+ * - `NATS_NOT_FOUND` if there is no message to return.
+ * - `NATS_INVALID_ARG` if the options are invalid, or rejected by the server.
+ * - `NATS_NO_RESPONDERS` if the stream does not exist or does not allow direct get.
+ * - `NATS_TIMEOUT` if the whole response was not received in time.
+ * - `NATS_ERR` for any other error returned by the server. The text returned by
+ * #nats_GetLastError includes the server's status code and description.
+ *
+ * If the call fails, no partial result is returned.
+ *
+ * \note The server rejects a request for which more than 1024 subjects match,
+ * with the status `413 Too Many Results`. This is checked before the `Batch`
+ * limit is applied, so paging does not help: use several requests with
+ * narrower subjects instead.
+ *
+ * \note This API can only be used against servers that support getting the
+ * last messages of several subjects, which is `v2.11.0+`.
+ *
+ * @see jsDirectGetLastMsgsOptions_Init
+ * @see jsDirectGetLastMsgsResult_Destroy
+ *
+ * @param result the pointer to the #jsDirectGetLastMsgsResult object that will be filled by this call. Its
+ * previous content is ignored and overwritten.
+ * @param js the pointer to the #jsCtx context.
+ * @param stream the name of the stream.
+ * @param opts the pointer to the #jsOptions object, possibly `NULL`.
+ * @param dgOpts the pointer to the #jsDirectGetLastMsgsOptions object, cannot be `NULL`.
+ */
+NATS_EXTERN natsStatus
+js_DirectGetLastMsgs(jsDirectGetLastMsgsResult *result, jsCtx *js, const char *stream,
+                     jsOptions *opts, jsDirectGetLastMsgsOptions *dgOpts);
+
+/** \brief Releases the content of a direct get last messages result.
+ *
+ * Destroys the messages that are still in the list and clears the result. The
+ * #jsDirectGetLastMsgsResult object itself is not freed. Calling this function
+ * after #js_DirectGetLastMsgs returned an error is allowed, and has no effect.
+ *
+ * As with any #natsMsgList, to keep a message, set its pointer in the `Msgs` array
+ * to `NULL` before this call.
+ *
+ * @param result the pointer to the #jsDirectGetLastMsgsResult object.
+ */
+NATS_EXTERN void
+jsDirectGetLastMsgsResult_Destroy(jsDirectGetLastMsgsResult *result);
 
 /** \brief Deletes a message from the stream.
  *

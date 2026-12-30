@@ -36981,8 +36981,597 @@ void test_JetStreamDirectGetMsg(void)
     testCond(strcmp(natsMsg_GetSubject(msg), "foo") == 0);
 
     natsMsg_Destroy(msg);
+    msg = NULL;
+
+    test("Publish empty msg with status and republish headers: ");
+    s = natsMsg_Create(&msg, "foo", NULL, NULL, 0);
+    IFOK(s, natsMsgHeader_Set(msg, STATUS_HDR, HDR_STATUS_NOT_FOUND_404));
+    IFOK(s, natsMsgHeader_Set(msg, JSSubject, "other"));
+    IFOK(s, natsMsgHeader_Set(msg, JSSequence, "1000"));
+    IFOK(s, js_PublishMsg(NULL, js, msg, NULL, NULL));
+    testCond(s == NATS_OK);
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    test("Msg is returned with its own subject and sequence: ");
+    testCond(_checkDirectGet(js, 7, NULL, NULL, "foo", 7) == NATS_OK);
 
     JS_TEARDOWN;
+}
+
+// Gets the last messages and checks that these are the expected ones, given as a
+// list of subjects in the stream sequence order.
+static natsStatus
+_checkDirectGetLast(jsDirectGetLastMsgsResult *res, jsCtx *js, jsDirectGetLastMsgsOptions *o,
+                    const char **expected, int expectedCount)
+{
+    natsStatus  s;
+    uint64_t    last = 0;
+    int         i;
+
+    s = js_DirectGetLastMsgs(res, js, "DGLM", NULL, o);
+    if ((s == NATS_OK) && (res->Msgs.Count != expectedCount))
+        s = NATS_ERR;
+    for (i=0; (s == NATS_OK) && (i < expectedCount); i++)
+    {
+        natsMsg *m = res->Msgs.Msgs[i];
+
+        if ((strcmp(natsMsg_GetSubject(m), expected[i]) != 0)
+            || (natsMsg_GetSequence(m) <= last)
+            || (natsMsg_GetTime(m) == 0))
+        {
+            s = NATS_ERR;
+        }
+        last = natsMsg_GetSequence(m);
+    }
+    if ((s == NATS_OK) && (res->LastSequence != last))
+        s = NATS_ERR;
+
+    return s;
+}
+
+static bool
+_isEmptyDirectGetLastResult(jsDirectGetLastMsgsResult *res)
+{
+    return (res->Msgs.Msgs == NULL) && (res->Msgs.Count == 0) && (res->NumPending == 0)
+            && (res->LastSequence == 0) && (res->UpToSequence == 0);
+}
+
+void test_JetStreamDirectGetLastMsgs(void)
+{
+    natsStatus                  s;
+    natsMsg                     *msg  = NULL;
+    natsMsg                     *kept = NULL;
+    const char                  *val  = NULL;
+    jsErrCode                   jerr  = 0;
+    int64_t                     tm    = 0;
+    uint64_t                    upTo  = 0;
+    uint64_t                    seq   = 0;
+    int                         i;
+    jsStreamConfig              cfg;
+    jsOptions                   jo;
+    jsDirectGetLastMsgsOptions  o;
+    jsDirectGetLastMsgsResult   res;
+
+    JS_SETUP(2, 11, 0);
+
+    memset(&res, 0, sizeof(res));
+
+    test("Create stream: ");
+    jsStreamConfig_Init(&cfg);
+    cfg.Name = "DGLM";
+    cfg.Subjects = (const char*[3]){"foo.>", "bar", "many.*"};
+    cfg.SubjectsLen = 3;
+    cfg.Storage = js_MemoryStorage;
+    cfg.AllowDirect = true;
+    s = js_AddStream(NULL, js, &cfg, NULL, &jerr);
+    testCond((s == NATS_OK) && (jerr == 0));
+
+    test("Options init: ");
+    s = jsDirectGetLastMsgsOptions_Init(NULL);
+    if (s == NATS_INVALID_ARG)
+    {
+        memset(&o, 0xFF, sizeof(o));
+        s = jsDirectGetLastMsgsOptions_Init(&o);
+    }
+    testCond((s == NATS_OK) && (o.Subjects == NULL) && (o.SubjectsLen == 0)
+                && (o.Batch == 0) && (o.MaxBytes == 0) && (o.UpToSequence == 0)
+                && (o.UpToTime == 0) && (o.Sequence == 0));
+    nats_clearLastError();
+
+    test("Destroy result with NULL: ");
+    jsDirectGetLastMsgsResult_Destroy(NULL);
+    testCond(true);
+
+    test("No subject: ");
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    if (s == NATS_INVALID_ARG)
+    {
+        o.Subjects = (const char*[1]){"bar"};
+        s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    }
+    if (s == NATS_INVALID_ARG)
+    {
+        o.Subjects = NULL;
+        o.SubjectsLen = 1;
+        s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    }
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("NULL or empty subject: ");
+    o.Subjects = (const char*[2]){"bar", NULL};
+    o.SubjectsLen = 2;
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    if (s == NATS_INVALID_ARG)
+    {
+        o.Subjects = (const char*[2]){"bar", ""};
+        s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    }
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    o.Subjects = (const char*[1]){"bar"};
+    o.SubjectsLen = 1;
+
+    test("Bad args: ");
+    s = js_DirectGetLastMsgs(NULL, js, "DGLM", NULL, &o);
+    if (s == NATS_INVALID_ARG)
+        s = js_DirectGetLastMsgs(&res, NULL, "DGLM", NULL, &o);
+    if (s == NATS_INVALID_ARG)
+        s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, NULL);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Stream name required: ");
+    s = js_DirectGetLastMsgs(&res, js, NULL, NULL, &o);
+    if (s == NATS_INVALID_ARG)
+        s = js_DirectGetLastMsgs(&res, js, "", NULL, &o);
+    testCond((s == NATS_INVALID_ARG)
+                && (strstr(nats_GetLastError(NULL), jsErrStreamNameRequired) != NULL));
+    nats_clearLastError();
+
+    test("Negative limits: ");
+    o.Batch = -1;
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    o.Batch = 0;
+    if (s == NATS_INVALID_ARG)
+    {
+        o.MaxBytes = -1;
+        s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+        o.MaxBytes = 0;
+    }
+    if (s == NATS_INVALID_ARG)
+    {
+        o.UpToTime = -1;
+        s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+        o.UpToTime = 0;
+    }
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+
+    test("Both up to sequence and time: ");
+    o.UpToSequence = 1;
+    o.UpToTime = 1;
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond(s == NATS_INVALID_ARG);
+    nats_clearLastError();
+    o.UpToSequence = 0;
+    o.UpToTime = 0;
+
+    test("Empty stream: ");
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond((s == NATS_NOT_FOUND) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+
+    // Last sequences: foo.a=4, foo.b=2, foo.c=5, bar=6
+    test("Populate: ");
+    s = js_Publish(NULL, js, "foo.a", "1", 1, NULL, NULL);
+    IFOK(s, js_Publish(NULL, js, "foo.b", "2", 1, NULL, NULL));
+    IFOK(s, js_Publish(NULL, js, "bar", "3", 1, NULL, NULL));
+    nats_Sleep(50);
+    IFOK(s, js_Publish(NULL, js, "foo.a", "4", 1, NULL, NULL));
+    // Empty message, with headers that could be mistaken for the end of the response.
+    IFOK(s, natsMsg_Create(&msg, "foo.c", NULL, NULL, 0));
+    IFOK(s, natsMsgHeader_Set(msg, "MyHeader", "MyValue"));
+    IFOK(s, natsMsgHeader_Set(msg, STATUS_HDR, HDR_STATUS_EOB_204));
+    IFOK(s, js_PublishMsg(NULL, js, msg, NULL, NULL));
+    natsMsg_Destroy(msg);
+    msg = NULL;
+    IFOK(s, js_Publish(NULL, js, "bar", "6", 1, NULL, NULL));
+    testCond(s == NATS_OK);
+
+    test("One subject: ");
+    s = _checkDirectGetLast(&res, js, &o, (const char*[1]){"bar"}, 1);
+    testCond((s == NATS_OK)
+                && (natsMsg_GetSequence(res.Msgs.Msgs[0]) == 6)
+                && (natsMsg_GetDataLength(res.Msgs.Msgs[0]) == 1)
+                && (*natsMsg_GetData(res.Msgs.Msgs[0]) == '6')
+                && (res.NumPending == 0)
+                && (res.UpToSequence == 6));
+
+    test("Destroy clears the result: ");
+    jsDirectGetLastMsgsResult_Destroy(&res);
+    testCond(_isEmptyDirectGetLastResult(&res));
+
+    test("Several subjects: ");
+    o.Subjects = (const char*[3]){"bar", "foo.a", "foo.none"};
+    o.SubjectsLen = 3;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[2]){"foo.a", "bar"}, 2);
+    testCond((s == NATS_OK) && (res.NumPending == 0));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Wildcard: ");
+    o.Subjects = (const char*[1]){"foo.*"};
+    o.SubjectsLen = 1;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[3]){"foo.b", "foo.a", "foo.c"}, 3);
+    testCond(s == NATS_OK);
+
+    test("Empty message and headers preserved: ");
+    testCond((s == NATS_OK)
+                && (natsMsg_GetDataLength(res.Msgs.Msgs[2]) == 0)
+                && (natsMsgHeader_Get(res.Msgs.Msgs[2], "MyHeader", &val) == NATS_OK)
+                && (strcmp(val, "MyValue") == 0)
+                && (natsMsgHeader_Get(res.Msgs.Msgs[2], STATUS_HDR, &val) == NATS_OK)
+                && (strcmp(val, HDR_STATUS_EOB_204) == 0));
+
+    test("Message can be kept: ");
+    if (s == NATS_OK)
+    {
+        kept = res.Msgs.Msgs[0];
+        res.Msgs.Msgs[0] = NULL;
+    }
+    jsDirectGetLastMsgsResult_Destroy(&res);
+    testCond((kept != NULL) && (strcmp(natsMsg_GetSubject(kept), "foo.b") == 0));
+    natsMsg_Destroy(kept);
+
+    test("Overlapping subjects: ");
+    o.Subjects = (const char*[3]){"foo.*", "foo.a", ">"};
+    o.SubjectsLen = 3;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[4]){"foo.b", "foo.a", "foo.c", "bar"}, 4);
+    testCond(s == NATS_OK);
+    // Use the time of "foo.a" (sequence 4) for the up to time test.
+    if (s == NATS_OK)
+        tm = natsMsg_GetTime(res.Msgs.Msgs[1]);
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    o.Subjects = (const char*[1]){">"};
+    o.SubjectsLen = 1;
+
+    // With one message left, some servers report no pending message at the end.
+    test("Batch, one message left: ");
+    o.Batch = 3;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[3]){"foo.b", "foo.a", "foo.c"}, 3);
+    testCond((s == NATS_OK) && (res.NumPending == 1) && (res.UpToSequence == 6));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Batch, first page: ");
+    o.Batch = 2;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[2]){"foo.b", "foo.a"}, 2);
+    testCond((s == NATS_OK) && (res.NumPending == 2)
+                && (res.LastSequence == 4) && (res.UpToSequence == 6));
+    seq  = res.LastSequence;
+    upTo = res.UpToSequence;
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    // The second page must not be affected by this new message.
+    test("Batch, second page: ");
+    s = js_Publish(NULL, js, "foo.c", "7", 1, NULL, NULL);
+    o.Sequence     = seq + 1;
+    o.UpToSequence = upTo;
+    IFOK(s, _checkDirectGetLast(&res, js, &o, (const char*[2]){"foo.c", "bar"}, 2));
+    testCond((s == NATS_OK) && (res.NumPending == 0)
+                && (res.LastSequence == 6) && (res.UpToSequence == 6));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Batch, past the last page: ");
+    o.Sequence = upTo + 1;
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond((s == NATS_NOT_FOUND) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+    o.Batch        = 0;
+    o.Sequence     = 0;
+    o.UpToSequence = 0;
+
+    test("Max bytes: ");
+    o.MaxBytes = 1;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[1]){"foo.b"}, 1);
+    testCond((s == NATS_OK) && (res.NumPending == 3));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+    o.MaxBytes = 0;
+
+    test("Up to sequence: ");
+    o.UpToSequence = 3;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[3]){"foo.a", "foo.b", "bar"}, 3);
+    testCond((s == NATS_OK) && (res.UpToSequence == 3));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+    o.UpToSequence = 0;
+
+    test("Up to time: ");
+    o.UpToTime = tm;
+    s = _checkDirectGetLast(&res, js, &o, (const char*[3]){"foo.a", "foo.b", "bar"}, 3);
+    testCond((s == NATS_OK) && (res.UpToSequence == 3));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Up to time before first message: ");
+    o.UpToTime = 1000000000;
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond((s == NATS_NOT_FOUND) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+    o.UpToTime = 0;
+
+    test("Nothing matches: ");
+    o.Subjects = (const char*[1]){"foo.none"};
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond((s == NATS_NOT_FOUND) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+
+    test("Subject is escaped: ");
+    o.Subjects = (const char*[1]){"foo.\"\\\t"};
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond(s == NATS_NOT_FOUND);
+    nats_clearLastError();
+
+    // The stored message has the headers of a republished message.
+    test("Server's headers are used: ");
+    s = natsMsg_Create(&msg, "foo.d", NULL, "8", 1);
+    IFOK(s, natsMsgHeader_Set(msg, JSStream, "OTHER"));
+    IFOK(s, natsMsgHeader_Set(msg, JSSubject, "other"));
+    IFOK(s, natsMsgHeader_Set(msg, JSSequence, "1000"));
+    IFOK(s, natsMsgHeader_Set(msg, JSLastSequence, "999"));
+    IFOK(s, js_PublishMsg(NULL, js, msg, NULL, NULL));
+    natsMsg_Destroy(msg);
+    msg = NULL;
+    o.Subjects = (const char*[1]){"foo.d"};
+    IFOK(s, _checkDirectGetLast(&res, js, &o, (const char*[1]){"foo.d"}, 1));
+    testCond((s == NATS_OK) && (res.LastSequence == 8));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Stream does not exist: ");
+    s = js_DirectGetLastMsgs(&res, js, "NOT_FOUND", NULL, &o);
+    testCond((s == NATS_NO_RESPONDERS) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+
+    test("Direct get not allowed: ");
+    jsStreamConfig_Init(&cfg);
+    cfg.Name = "NO_DIRECT";
+    cfg.Subjects = (const char*[1]){"baz"};
+    cfg.SubjectsLen = 1;
+    cfg.Storage = js_MemoryStorage;
+    s = js_AddStream(NULL, js, &cfg, NULL, &jerr);
+    IFOK(s, js_Publish(NULL, js, "baz", "1", 1, NULL, NULL));
+    o.Subjects = (const char*[1]){"baz"};
+    IFOK(s, js_DirectGetLastMsgs(&res, js, "NO_DIRECT", NULL, &o));
+    testCond((s == NATS_NO_RESPONDERS) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+
+    test("Prefix: ");
+    jsOptions_Init(&jo);
+    jo.Prefix = "$JS.API";
+    o.Subjects = (const char*[1]){"bar"};
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", &jo, &o);
+    testCond((s == NATS_OK) && (res.Msgs.Count == 1));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Wrong domain: ");
+    jsOptions_Init(&jo);
+    jo.Domain = "WRONG";
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", &jo, &o);
+    testCond((s == NATS_NO_RESPONDERS) && _isEmptyDirectGetLastResult(&res));
+    nats_clearLastError();
+
+    test("Populate max number of subjects: ");
+    s = NATS_OK;
+    for (i=0; (s == NATS_OK) && (i < 1024); i++)
+    {
+        char subj[32];
+
+        snprintf(subj, sizeof(subj), "many.%d", i);
+        s = js_PublishAsync(js, subj, "x", 1, NULL);
+    }
+    IFOK(s, js_PublishAsyncComplete(js, NULL));
+    testCond(s == NATS_OK);
+
+    test("Max number of subjects: ");
+    o.Subjects = (const char*[1]){"many.*"};
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o);
+    testCond((s == NATS_OK) && (res.Msgs.Count == 1024) && (res.NumPending == 0));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    test("Too many subjects: ");
+    s = js_Publish(NULL, js, "many.1024", "x", 1, NULL, NULL);
+    o.Batch = 10;
+    IFOK(s, js_DirectGetLastMsgs(&res, js, "DGLM", NULL, &o));
+    testCond((s == NATS_ERR) && _isEmptyDirectGetLastResult(&res)
+                && (strstr(nats_GetLastError(NULL), "413 Too Many Results") != NULL));
+    nats_clearLastError();
+
+    JS_TEARDOWN;
+}
+
+// Describes a response sent by _directGetLastResponder().
+typedef struct __directGetLastResp
+{
+    const char  *status;        // if NULL, this is a message
+    const char  *desc;
+    const char  *seq;
+    const char  *lastSeq;
+
+} directGetLastResp;
+
+static void
+_directGetLastResponder(natsConnection *nc, natsSubscription *sub, natsMsg *req, void *closure)
+{
+    // The stream name, last token of the subject, is the index of the response to send.
+    const char          *stream = strrchr(natsMsg_GetSubject(req), '.') + 1;
+    directGetLastResp   *resp   = ((directGetLastResp**) closure)[atoi(stream)];
+    natsStatus          s       = NATS_OK;
+
+    for (; (s == NATS_OK) && ((resp->status != NULL) || (resp->seq != NULL)); resp++)
+    {
+        natsMsg *m = NULL;
+
+        s = natsMsg_Create(&m, natsMsg_GetReply(req), NULL,
+                           (resp->status == NULL ? "x" : NULL), (resp->status == NULL ? 1 : 0));
+        if (resp->status != NULL)
+        {
+            IFOK(s, natsMsgHeader_Set(m, STATUS_HDR, resp->status));
+            IFOK(s, natsMsgHeader_Set(m, DESCRIPTION_HDR, resp->desc));
+            IFOK(s, natsMsgHeader_Set(m, jsUpToSequenceHdr, "10"));
+        }
+        else
+        {
+            IFOK(s, natsMsgHeader_Set(m, JSStream, "S"));
+            IFOK(s, natsMsgHeader_Set(m, JSSubject, "foo"));
+            IFOK(s, natsMsgHeader_Set(m, JSTimeStamp, "2006-01-02T15:04:05Z"));
+            IFOK(s, natsMsgHeader_Set(m, JSSequence, resp->seq));
+        }
+        IFOK(s, natsMsgHeader_Set(m, jsNumPendingHdr, "0"));
+        if ((s == NATS_OK) && (resp->lastSeq != NULL))
+            s = natsMsgHeader_Set(m, JSLastSequence, resp->lastSeq);
+        IFOK(s, natsConnection_PublishMsg(nc, m));
+        natsMsg_Destroy(m);
+    }
+    natsMsg_Destroy(req);
+}
+
+// Checks how the library handles responses that a real server sends only
+// in situations that are not easy to reproduce.
+void test_JetStreamDirectGetLastMsgsResponses(void)
+{
+    natsStatus                  s;
+    natsSubscription            *sub  = NULL;
+    int64_t                     start = 0;
+    int64_t                     dur   = 0;
+    int                         i;
+    jsOptions                   jo;
+    jsDirectGetLastMsgsOptions  o;
+    jsDirectGetLastMsgsResult   res;
+    directGetLastResp           ok[]          = {{NULL, NULL, "3", "0"}, {NULL, NULL, "5", "3"}, {"204", "EOB", NULL, "5"}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           noEnd[]       = {{NULL, NULL, "3", "0"}, {NULL, NULL, "5", "3"}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           noResp[]      = {{NULL, NULL, NULL, NULL}};
+    directGetLastResp           badReq[]      = {{"408", "Bad Request", NULL, NULL}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           storeErr[]    = {{"500", "store failed", NULL, NULL}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           firstGone[]   = {{"404", "Message Not Found", NULL, NULL}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           secondGone[]  = {{NULL, NULL, "3", "0"}, {"404", "Message Not Found", NULL, NULL}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           lostFirst[]   = {{NULL, NULL, "5", "3"}, {"204", "EOB", NULL, "5"}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           lostLast[]    = {{NULL, NULL, "3", "0"}, {"204", "EOB", NULL, "5"}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           noLastSeq[]   = {{NULL, NULL, "3", NULL}, {"204", "EOB", NULL, "3"}, {NULL, NULL, NULL, NULL}};
+    directGetLastResp           badSeq[]      = {{NULL, NULL, "3", "0"}, {NULL, NULL, "abc", "3"}, {NULL, NULL, NULL, NULL}};
+    // The valid response is first, the others are in the same order as `cases`.
+    directGetLastResp           *responses[]  = {ok, noEnd, noResp, badReq, storeErr, firstGone,
+                                                 secondGone, lostFirst, lostLast, noLastSeq, badSeq};
+    struct
+    {
+        const char  *name;
+        natsStatus  status;
+        const char  *err;
+
+    } cases[] = {
+        {"No end of response: ",                NATS_TIMEOUT,       NULL},
+        {"No response: ",                       NATS_TIMEOUT,       NULL},
+        {"Bad request: ",                       NATS_INVALID_ARG,   "408 Bad Request"},
+        {"Store error: ",                       NATS_ERR,           "500 store failed"},
+        {"First message not found: ",           NATS_ERR,           "404 Message Not Found"},
+        {"Second message not found: ",          NATS_ERR,           "404 Message Not Found"},
+        {"First message lost: ",                NATS_ERR,           "incomplete"},
+        {"Last message lost: ",                 NATS_ERR,           "incomplete"},
+        {"Missing last sequence header: ",      NATS_ERR,           JSLastSequence},
+        {"Invalid sequence: ",                  NATS_ERR,           "invalid sequence 'abc'"},
+    };
+
+    JS_SETUP(2, 11, 0);
+
+    jsOptions_Init(&jo);
+    jo.Prefix = "fake";
+    jsDirectGetLastMsgsOptions_Init(&o);
+    o.Subjects = (const char*[1]){"foo"};
+    o.SubjectsLen = 1;
+
+    test("Create responder: ");
+    s = natsConnection_Subscribe(&sub, nc, "fake.DIRECT.GET.*", _directGetLastResponder, (void*) responses);
+    testCond(s == NATS_OK);
+
+    test("Valid response: ");
+    s = js_DirectGetLastMsgs(&res, js, "0", &jo, &o);
+    testCond((s == NATS_OK) && (res.Msgs.Count == 2)
+                && (res.LastSequence == 5) && (res.UpToSequence == 10));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    for (i=0; i < (int) (sizeof(cases) / sizeof(cases[0])); i++)
+    {
+        char stream[16];
+
+        test(cases[i].name);
+        snprintf(stream, sizeof(stream), "%d", i + 1);
+        jo.Wait = (cases[i].status == NATS_TIMEOUT ? 200 : 5000);
+        start   = nats_Now();
+        s       = js_DirectGetLastMsgs(&res, js, stream, &jo, &o);
+        dur     = nats_Now() - start;
+        testCond((s == cases[i].status)
+                    && _isEmptyDirectGetLastResult(&res)
+                    && ((cases[i].err == NULL) || (strstr(nats_GetLastError(NULL), cases[i].err) != NULL))
+                    && ((s != NATS_TIMEOUT) || ((dur >= 180) && (dur < 2000))));
+        nats_clearLastError();
+    }
+
+    natsSubscription_Destroy(sub);
+    JS_TEARDOWN;
+}
+
+void test_JetStreamDirectGetLastMsgsDomain(void)
+{
+    natsStatus                  s;
+    natsConnection              *nc = NULL;
+    jsCtx                       *js = NULL;
+    natsPid                     pid = NATS_INVALID_PID;
+    char                        datastore[256] = {'\0'};
+    char                        cmdLine[1024]  = {'\0'};
+    char                        confFile[256]  = {'\0'};
+    jsStreamConfig              cfg;
+    jsOptions                   jo;
+    jsDirectGetLastMsgsOptions  o;
+    jsDirectGetLastMsgsResult   res;
+
+    ENSURE_JS_VERSION(2, 11, 0);
+
+    _makeUniqueDir(datastore, sizeof(datastore), "datastore_");
+    _createConfFile(confFile, sizeof(confFile), " jetstream: { domain: ABC }\n");
+
+    test("Start JS server: ");
+    snprintf(cmdLine, sizeof(cmdLine), "-js -sd %s -c %s", datastore, confFile);
+    pid = _startServer("nats://127.0.0.1:4222", cmdLine, true);
+    CHECK_SERVER_STARTED(pid);
+    testCond(true);
+
+    test("Connect and create stream: ");
+    s = natsConnection_ConnectTo(&nc, NATS_DEFAULT_URL);
+    IFOK(s, natsConnection_JetStream(&js, nc, NULL));
+    jsStreamConfig_Init(&cfg);
+    cfg.Name = "DGLM";
+    cfg.Subjects = (const char*[1]){"foo.*"};
+    cfg.SubjectsLen = 1;
+    cfg.AllowDirect = true;
+    IFOK(s, js_AddStream(NULL, js, &cfg, NULL, NULL));
+    IFOK(s, js_Publish(NULL, js, "foo.a", "1", 1, NULL, NULL));
+    IFOK(s, js_Publish(NULL, js, "foo.b", "2", 1, NULL, NULL));
+    testCond(s == NATS_OK);
+
+    test("Get with domain: ");
+    jsOptions_Init(&jo);
+    jo.Domain = "ABC";
+    jsDirectGetLastMsgsOptions_Init(&o);
+    o.Subjects = (const char*[1]){"foo.*"};
+    o.SubjectsLen = 1;
+    s = js_DirectGetLastMsgs(&res, js, "DGLM", &jo, &o);
+    testCond((s == NATS_OK) && (res.Msgs.Count == 2));
+    jsDirectGetLastMsgsResult_Destroy(&res);
+
+    jsCtx_Destroy(js);
+    natsConnection_Destroy(nc);
+    _stopServer(pid);
+    rmtree(datastore);
+    remove(confFile);
 }
 
 void test_JetStreamNakWithDelay(void)

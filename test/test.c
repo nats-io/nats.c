@@ -21541,6 +21541,79 @@ void test_UserCredsCallbacks(void)
     _destroyDefaultThreadArgs(&arg);
 }
 
+static natsStatus
+_userJWTToEscapeCB(char **userJWT, char **customErrTxt, void *closure)
+{
+    *userJWT = strdup("j\"w\\t\n");
+    return (*userJWT == NULL ? NATS_NO_MEMORY : NATS_OK);
+}
+
+static natsStatus
+_checkConnectEscaping(char *buffer)
+{
+    // The user would add a field to the CONNECT protocol if not escaped.
+    // The name has all short escapes, other control characters, and some
+    // characters ('/' and UTF-8) that must be sent unchanged.
+    if ((strstr(buffer, "\"jwt\":\"j\\\"w\\\\t\\n\",") == NULL)
+        || (strstr(buffer, "\"user\":\"u\\\",\\\"injected\\\":\\\"x\",") == NULL)
+        || (strstr(buffer, "\"pass\":\"p\\\"\\\\\\n\",") == NULL)
+        || (strstr(buffer, "\"auth_token\":\"t\\\"\\\\\\t\",") == NULL)
+        || (strstr(buffer, "\"name\":\"n\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u0007\\u000b\\u001f/\xc3\xa9\",") == NULL))
+    {
+        return NATS_ERR;
+    }
+    return NATS_OK;
+}
+
+void test_ConnectEscapesJSONStrings(void)
+{
+    natsStatus          s;
+    natsConnection      *nc     = NULL;
+    natsOptions         *opts   = NULL;
+    natsThread          *t      = NULL;
+    struct threadArg    arg;
+
+    s = _createDefaultThreadArgsForCbTests(&arg);
+    IFOK(s, natsOptions_Create(&opts));
+    IFOK(s, natsOptions_SetUserInfo(opts, "u\",\"injected\":\"x", "p\"\\\n"));
+    IFOK(s, natsOptions_SetToken(opts, "t\"\\\t"));
+    IFOK(s, natsOptions_SetName(opts, "n\"\\\b\f\n\r\t\x01\a\v\x1f/\xc3\xa9"));
+    IFOK(s, natsOptions_SetUserCredentialsCallbacks(opts, _userJWTToEscapeCB, NULL, _sigCB, NULL));
+    if (s == NATS_OK)
+    {
+        // Set this to error, the mock server should set it to OK
+        // if it can start successfully.
+        arg.status = NATS_ERR;
+        arg.checkInfoCB = _checkConnectEscaping;
+        arg.string = "INFO {\"server_id\":\"22\",\"version\":\"latest\",\"go\":\"latest\",\"port\":4222,\"max_payload\":1048576,\"nonce\":\"nonce\"}\r\n";
+        s = natsThread_Create(&t, _startMockupServerThread, (void*) &arg);
+    }
+    if (s != NATS_OK)
+        FAIL("Unable to setup test");
+
+    // Wait for server to be ready
+    natsMutex_Lock(arg.m);
+    while ((s != NATS_TIMEOUT) && (arg.status != NATS_OK))
+        s = natsCondition_TimedWait(arg.c, arg.m, 2000);
+    natsMutex_Unlock(arg.m);
+
+    test("Fields are escaped in CONNECT: ");
+    IFOK(s, natsConnection_Connect(&nc, opts));
+    testCond(s == NATS_OK);
+
+    // Notify mock server we are done
+    natsMutex_Lock(arg.m);
+    arg.done = true;
+    natsCondition_Signal(arg.c);
+    natsMutex_Unlock(arg.m);
+
+    natsConnection_Destroy(nc);
+    natsOptions_Destroy(opts);
+    natsThread_Join(t);
+    natsThread_Destroy(t);
+    _destroyDefaultThreadArgs(&arg);
+}
+
 void test_UserCredsFromMemory(void)
 {
     natsStatus          s       = NATS_OK;

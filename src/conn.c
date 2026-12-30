@@ -1051,8 +1051,8 @@ _connectProto(natsConnection *nc, char **proto, bool *pqSig)
     char        *ujwt  = NULL;
     char        *nkey  = NULL;
     char        *euser = NULL;
-    char        *epwd  = NULL;
-    char        *etoken= NULL;
+    char        *epwd = NULL;
+    char        *etoken = NULL;
     char        *ename = NULL;
     int         res;
     unsigned char   *sigRaw    = NULL;

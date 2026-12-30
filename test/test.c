@@ -312,6 +312,54 @@ void test_natsStrCaseStr(void)
     testCond(res == NULL);
 }
 
+void test_natsTrim(void)
+{
+    struct
+    {
+        const char *name;
+        const char *in;
+        const char *out;
+    } tcs[] = {
+        {"nothing to trim",         "abc",                      "abc"},
+        {"leading",                 "  abc",                    "abc"},
+        {"trailing",                "abc  ",                    "abc"},
+        {"both ends",               "  abc  ",                  "abc"},
+        {"all whitespace types",    " \t\n\v\f\rabc\r\f\v\n\t ", "abc"},
+        {"only in the middle",      "no trim",                  "no trim"},
+        {"inner whitespace kept",   " a \t\r\n b ",             "a \t\r\n b"},
+        {"single character",        " a ",                      "a"},
+        {"non-ASCII kept",          " \xC3\xA9 ",               "\xC3\xA9"},
+        {"empty",                   "",                         ""},
+        {"only whitespace",         " \t\r\n ",                 ""},
+    };
+    int i;
+
+    for (i = 0; i < (int) (sizeof(tcs) / sizeof(tcs[0])); i++)
+    {
+        natsStatus  s;
+        char        *res = NULL;
+
+        testf("Trim (%s): ", tcs[i].name);
+        s = nats_Trim(&res, tcs[i].in);
+        // The result is always a copy, even if there is nothing to trim.
+        testCond((s == NATS_OK)
+                 && (res != NULL)
+                 && (res != tcs[i].in)
+                 && (strcmp(res, tcs[i].out) == 0));
+        free(res);
+    }
+
+    {
+        natsStatus  s;
+        char        *res = NULL;
+
+        test("Trim (NULL): ");
+        s = nats_Trim(&res, NULL);
+        testCond((s == NATS_INVALID_ARG) && (res == NULL));
+        nats_clearLastError();
+    }
+}
+
 void test_natsSnprintf(void)
 {
 #if _WIN32

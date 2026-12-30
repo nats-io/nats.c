@@ -214,6 +214,9 @@ _dupTrimmed(char **res, const char *ptr, int len)
 natsStatus
 nats_Trim(char **pres, const char *s)
 {
+    if (s == NULL)
+        return nats_setDefaultError(NATS_INVALID_ARG);
+
     return _dupTrimmed(pres, s, (int) strlen(s));
 }
 

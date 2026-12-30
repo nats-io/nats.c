@@ -5084,6 +5084,43 @@ void test_natsBase32Decode(void)
     testCond((s == NATS_ERR)
                 && (nats_GetLastError(NULL) != NULL)
                 && (strstr(nats_GetLastError(NULL), "invalid") != NULL));
+    nats_clearLastError();
+
+    test("Non-ASCII byte: ");
+    s = nats_Base32_DecodeString((char*)"KRU\xC3\xA9GS4Z", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_ERR)
+                && (nats_GetLastError(NULL) != NULL)
+                && (strstr(nats_GetLastError(NULL), "location 4") != NULL));
+    nats_clearLastError();
+
+    test("Final group with no whole byte: ");
+    s = nats_Base32_DecodeString((char*)"AAA", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_ERR) && (strstr(nats_GetLastError(NULL), "invalid length") != NULL));
+    nats_clearLastError();
+
+    test("Non-zero trailing bits (case 2): ");
+    s = nats_Base32_DecodeString((char*)"AB", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_ERR) && (strstr(nats_GetLastError(NULL), "trailing bits at location 2") != NULL));
+    nats_clearLastError();
+
+    test("Non-zero trailing bits (case 4): ");
+    s = nats_Base32_DecodeString((char*)"ABCD", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_ERR) && (strstr(nats_GetLastError(NULL), "trailing bits at location 4") != NULL));
+    nats_clearLastError();
+
+    test("Non-zero trailing bits (case 5): ");
+    s = nats_Base32_DecodeString((char*)"ABCDF", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_ERR) && (strstr(nats_GetLastError(NULL), "trailing bits at location 5") != NULL));
+    nats_clearLastError();
+
+    test("Non-zero trailing bits (case 7): ");
+    s = nats_Base32_DecodeString((char*)"ABCDEFG", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_ERR) && (strstr(nats_GetLastError(NULL), "trailing bits at location 7") != NULL));
+    nats_clearLastError();
+
+    test("Zero trailing bits: ");
+    s = nats_Base32_DecodeString((char*)"AE", dst, (int) sizeof(dst), &dstLen);
+    testCond((s == NATS_OK) && (dstLen == 1) && (dst[0] == 1));
 }
 
 void test_natsBase64Encode(void)

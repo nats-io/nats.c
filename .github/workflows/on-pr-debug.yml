@@ -110,10 +110,13 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Build
+        shell: bash
         env:
           VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
         run: |
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DNATS_BUILD_STREAMING=OFF -DNATS_WITH_EXPERIMENTAL=ON
+          set -o pipefail
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DNATS_BUILD_STREAMING=OFF -DNATS_WITH_EXPERIMENTAL=ON | tee cmake.log
+          grep -q "Post-quantum nkeys: enabled" cmake.log
           cmake --build build
 
       - name: Test

@@ -8566,6 +8566,154 @@ void test_AsyncINFO(void)
 }
 
 static void
+_connectURLsMockupServer(void *closure)
+{
+    struct threadArg    *arg = (struct threadArg*) closure;
+    natsStatus          s    = NATS_OK;
+    natsSock            sock = NATS_SOCK_INVALID;
+    natsSockCtx         ctx;
+    char                buffer[1024];
+
+    memset(&ctx, 0, sizeof(natsSockCtx));
+
+    s = _startMockupServer(&sock, "127.0.0.1", "4222");
+
+    natsMutex_Lock(arg->m);
+    arg->status = s;
+    arg->done = true;
+    natsCondition_Signal(arg->c);
+    natsMutex_Unlock(arg->m);
+
+    if ((s == NATS_OK)
+            && (((ctx.fd = accept(sock, NULL, NULL)) == NATS_SOCK_INVALID)
+                    || (natsSock_SetCommonTcpOptions(ctx.fd) != NATS_OK)))
+    {
+        s = NATS_SYS_ERROR;
+    }
+    if (s == NATS_OK)
+        s = natsSock_WriteFully(&ctx, arg->string, (int) strlen(arg->string));
+    if (s == NATS_OK)
+    {
+        memset(buffer, 0, sizeof(buffer));
+        // Read CONNECT and PING sent by the client.
+        s = natsSock_ReadLine(&ctx, buffer, sizeof(buffer));
+        IFOK(s, natsSock_ReadLine(&ctx, buffer, sizeof(buffer)));
+    }
+    IFOK(s, natsSock_WriteFully(&ctx, _PONG_PROTO_, _PONG_PROTO_LEN_));
+
+    natsMutex_Lock(arg->m);
+    while (!arg->closed)
+        natsCondition_Wait(arg->c, arg->m);
+    if (arg->status == NATS_OK)
+        arg->status = s;
+    natsMutex_Unlock(arg->m);
+
+    if (ctx.fd != NATS_SOCK_INVALID)
+        natsSock_Close(ctx.fd);
+    if (sock != NATS_SOCK_INVALID)
+        natsSock_Close(sock);
+}
+
+static bool
+_poolHasServer(char **servers, int count, const char *url)
+{
+    int i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (strcmp(servers[i], url) == 0)
+            return true;
+    }
+    return false;
+}
+
+void test_ConnectURLsSkipUnusable(void)
+{
+    natsStatus          s = NATS_OK;
+    natsConnection      *nc = NULL;
+    natsOptions         *opts = NULL;
+    natsThread          *t = NULL;
+    struct threadArg    arg;
+    char                **servers = NULL;
+    int                 count = 0;
+    int                 i;
+    const char          *info =
+        "INFO {\"connect_urls\":[\"h:x\",\"h:-1\",\"h:0\",\"h:99999\",\"h\\ni:4222\",\"127.0.0.1:4223\"]}\r\n";
+
+    s = _createDefaultThreadArgsForCbTests(&arg);
+    IFOK(s, natsOptions_Create(&opts));
+    IFOK(s, natsOptions_SetURL(opts, "nats://127.0.0.1:4222"));
+    IFOK(s, natsOptions_SetAllowReconnect(opts, false));
+    IFOK(s, natsOptions_SetNoRandomize(opts, true));
+    if (s != NATS_OK)
+        FAIL("Unable to setup test");
+
+    arg.string = info;
+    arg.status = NATS_ERR;
+    s = natsThread_Create(&t, _connectURLsMockupServer, (void*) &arg);
+    if (s == NATS_OK)
+    {
+        natsMutex_Lock(arg.m);
+        while (!arg.done)
+            natsCondition_Wait(arg.c, arg.m);
+        s = arg.status;
+        natsMutex_Unlock(arg.m);
+    }
+
+    test("Connect succeeds when connect_urls contains unusable entries: ");
+    IFOK(s, natsConnection_Connect(&nc, opts));
+    testCond(s == NATS_OK);
+
+    test("Usable discovered URL is kept in the pool: ");
+    s = natsConnection_GetServers(nc, &servers, &count);
+    testCond((s == NATS_OK)
+                && _poolHasServer(servers, count, "nats://127.0.0.1:4222")
+                && _poolHasServer(servers, count, "nats://127.0.0.1:4223"));
+
+    test("Unusable connect_urls entries are not kept in the pool: ");
+    testCond((count == 2)
+                && !_poolHasServer(servers, count, "nats://h:0")
+                && !_poolHasServer(servers, count, "nats://h:99999"));
+
+    if (servers != NULL)
+    {
+        for (i = 0; i < count; i++)
+            free(servers[i]);
+        free(servers);
+        servers = NULL;
+    }
+
+    natsConnection_Destroy(nc);
+    nc = NULL;
+
+    if (t != NULL)
+    {
+        natsMutex_Lock(arg.m);
+        arg.closed = true;
+        natsCondition_Signal(arg.c);
+        natsMutex_Unlock(arg.m);
+
+        natsThread_Join(t);
+        natsThread_Destroy(t);
+        t = NULL;
+    }
+
+    natsOptions_Destroy(opts);
+    opts = NULL;
+    _destroyDefaultThreadArgs(&arg);
+    nats_clearLastError();
+
+    test("User supplied URL with an invalid port still fails: ");
+    s = natsOptions_Create(&opts);
+    IFOK(s, natsOptions_SetURL(opts, "nats://h:x"));
+    IFOK(s, natsOptions_SetAllowReconnect(opts, false));
+    IFOK(s, natsConnection_Connect(&nc, opts));
+    testCond((s == NATS_INVALID_ARG) && (nc == NULL));
+    natsOptions_Destroy(opts);
+    nats_clearLastError();
+}
+
+static void
 _parallelRequests(void *closure)
 {
     natsConnection      *nc = (natsConnection*) closure;

@@ -39,6 +39,13 @@ _createSrv(natsSrv **newSrv, char *url, bool implicit, const char *tlsName)
     srv->isImplicit = implicit;
 
     s = natsUrl_Create(&(srv->url), url);
+    // Discovered URLs must be usable as TCP endpoints. User-supplied URLs
+    // keep the existing parser rules.
+    if ((s == NATS_OK) && implicit
+            && ((srv->url->port < 1) || (srv->url->port > 65535)))
+    {
+        s = nats_setError(NATS_INVALID_ARG, "invalid port '%d'", srv->url->port);
+    }
     if ((s == NATS_OK) && (tlsName != NULL))
     {
         srv->tlsName = NATS_STRDUP(tlsName);
@@ -243,6 +250,10 @@ natsSrvPool_addNewURLs(natsSrvPool *pool, const natsUrl *curUrl, char **urls, in
         char *entry = urls[i];
         char *at    = strrchr(entry, '@');
 
+        // A line break cannot appear in a host:port the client can dial.
+        if (strpbrk(entry, "\r\n") != NULL)
+            continue;
+
         // Never use user info from a server-supplied entry: the
         // credentials the user configured apply to discovered servers.
         if (at != NULL)
@@ -331,15 +342,21 @@ natsSrvPool_addNewURLs(natsSrvPool *pool, const natsUrl *curUrl, char **urls, in
             }
 
             snprintf(url, sizeof(url), "nats://%s", curl);
-            if (!found)
-            {
-                // Make sure that localhost URL is always stored in lower case.
-                if (isLH)
-                    snprintf(url, sizeof(url), "nats://localhost%s", sport);
+            // Make sure that localhost URL is always stored in lower case.
+            if (!found && isLH)
+                snprintf(url, sizeof(url), "nats://localhost%s", sport);
 
-                *added = true;
-            }
             s = _addURLToPool(pool, url, true, tlsName);
+            // An unusable discovery hint must not reject the current server
+            // or the other entries in connect_urls. Memory errors still fail.
+            if ((s != NATS_OK) && (s != NATS_NO_MEMORY))
+            {
+                nats_clearLastError();
+                s = NATS_OK;
+                continue;
+            }
+            if ((s == NATS_OK) && !found)
+                *added = true;
         }
         natsStrHashIter_Done(&iter);
         if ((s == NATS_OK) && *added && pool->randomize)

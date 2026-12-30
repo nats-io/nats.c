@@ -4816,9 +4816,8 @@ _getJwtOrSeed(char **val, const char *fn, bool seed, int item)
         s = NATS_OK;
         if (!seed)
         {
-            *val = NATS_STRDUP(natsBuf_Data(buf));
-            if (*val == NULL)
-                s = nats_setDefaultError(NATS_NO_MEMORY);
+            // The caller decides whether to accept it.
+            s = nats_Trim(val, natsBuf_Data(buf));
         }
         else
         {
@@ -4835,9 +4834,7 @@ _getJwtOrSeed(char **val, const char *fn, bool seed, int item)
 
                 if ((*ptr != '\0') && (*ptr == 'S') && (*(ptr+1) == 'U'))
                 {
-                    *val = NATS_STRDUP(ptr);
-                    if (*val == NULL)
-                        s = nats_setDefaultError(NATS_NO_MEMORY);
+                    s = nats_Trim(val, ptr);
                     break;
                 }
 
@@ -4854,6 +4851,29 @@ _getJwtOrSeed(char **val, const char *fn, bool seed, int item)
         buf = NULL;
     }
     return NATS_UPDATE_ERR_STACK(s);
+}
+
+// Reports whether s has a JWT's shape: "eyJ", two dots, and only base64url characters and '='.
+// It does not decode s.
+static bool
+_isJWTShaped(const char *s)
+{
+    int dots = 0;
+
+    if (strncmp(s, "eyJ", 3) != 0)
+        return false;
+
+    for (; *s != '\0'; s++)
+    {
+        char c = *s;
+
+        if (c == '.')
+            dots++;
+        else if (!(((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z')) || ((c >= '0') && (c <= '9'))
+                    || (c == '-') || (c == '_') || (c == '=')))
+            return false;
+    }
+    return (dots == 2);
 }
 
 static natsStatus
@@ -4881,6 +4901,28 @@ _freeSeed(char *encodedSeed)
     NATS_FREE(encodedSeed);
 }
 
+// Reports whether the creds are post-quantum: the JWT-slot value or the seed has
+// a post-quantum header. A seed that does not load counts as classical; signing
+// reports it before CONNECT is sent.
+static bool
+_isPQCreds(userCreds *uc, const char *userJWT)
+{
+    char    *encodedSeed = NULL;
+    bool    pq;
+
+    if (natsKeys_IsPQSeed(userJWT))
+        return true;
+
+    if (_loadSeed(uc, &encodedSeed) != NATS_OK)
+    {
+        nats_clearLastError();
+        return false;
+    }
+    pq = natsKeys_IsPQSeed(encodedSeed);
+    _freeSeed(encodedSeed);
+    return pq;
+}
+
 natsStatus
 natsConn_userCreds(char **userJWT, char **customErrTxt, void *closure)
 {
@@ -4891,6 +4933,19 @@ natsConn_userCreds(char **userJWT, char **customErrTxt, void *closure)
         s = nats_GetJWTOrSeed(userJWT, uc->jwtAndSeedContent, 0);
     else
         s = _getJwtOrSeed(userJWT, uc->userOrChainedFile, false, 0);
+
+    // With post-quantum creds, never send something that is not a JWT, such as a
+    // seed, and leave it out of the error. Classical creds are sent as before: a
+    // server that does not check the JWT accepts them.
+    if ((s == NATS_OK) && !_isJWTShaped(*userJWT) && _isPQCreds(uc, *userJWT))
+    {
+        _freeSeed(*userJWT);
+        *userJWT = NULL;
+        if (uc->jwtAndSeedContent != NULL)
+            s = nats_setError(NATS_ERR, "%s", "invalid JWT in user credentials");
+        else
+            s = nats_setError(NATS_ERR, "invalid JWT in '%s'", uc->userOrChainedFile);
+    }
 
     return NATS_UPDATE_ERR_STACK(s);
 }

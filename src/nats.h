@@ -4420,6 +4420,11 @@ natsOptions_SetUserCredentialsCallbacks(natsOptions *opts,
  * If the file does not contain the user NKey seed, then the `seedFile` file
  * name must be specified and must contain the user NKey seed.
  *
+ * The JWT is sent without surrounding whitespace. The seed may be a
+ * post-quantum (`SUPQ...`) seed, which needs a library and a server with
+ * post-quantum support; with post-quantum credentials, the connect fails if
+ * the JWT block does not hold a JWT, and the value is not sent.
+ *
  * \note natsOptions_SetUserCredentialsFromFiles() and natsOptions_SetNKey()
  * are mutually exclusive. Calling this function will remove the NKey and
  * replace the signature handler, that was set with natsOptions_SetNKey(),

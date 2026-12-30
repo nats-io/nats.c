@@ -14080,6 +14080,136 @@ void test_FlushErrOnDisconnect(void)
     _destroyDefaultThreadArgs(&arg);
 }
 
+static void
+_flushPingWriteErrorServer(void *arg)
+{
+    natsSock    listener = *((natsSock*) arg);
+    natsSockCtx ctx;
+    char        line[1024];
+    const char  *info = "INFO {\"server_id\":\"test\",\"version\":\"2.14.0\",\"max_payload\":1048576}\r\n";
+    natsStatus  s = NATS_OK;
+
+    natsSock_Init(&ctx);
+    ctx.fd = accept(listener, NULL, NULL);
+    if (ctx.fd == NATS_SOCK_INVALID)
+        return;
+
+    s = natsSock_WriteFully(&ctx, info, (int) strlen(info));
+    memset(line, 0, sizeof(line));
+    while (s == NATS_OK)
+    {
+        s = natsSock_ReadLine(&ctx, line, sizeof(line));
+        if (s != NATS_OK)
+            break;
+        if (strcmp(line, "PING") == 0)
+            s = natsSock_WriteFully(&ctx, _PONG_PROTO_, _PONG_PROTO_LEN_);
+    }
+    natsSock_Close(ctx.fd);
+}
+
+void test_FlushErrOnPingWrite(void)
+{
+    int iteration;
+
+    for (iteration = 0; iteration < 2; iteration++)
+    {
+        natsStatus      s           = NATS_OK;
+        natsSock        listener    = NATS_SOCK_INVALID;
+        natsThread      *t          = NULL;
+        natsConnection  *nc         = NULL;
+        natsOptions     *opts       = NULL;
+        natsStatus      success     = NATS_ERR;
+        natsStatus      failure     = NATS_OK;
+        bool            cleanList   = false;
+        int             shutdownRes = -1;
+        natsPong        pending;
+
+        memset(&pending, 0, sizeof(pending));
+        pending.id = 1000;
+
+        s = _startMockupServer(&listener, "127.0.0.1", "4222");
+        IFOK(s, natsThread_Create(&t, _flushPingWriteErrorServer, (void*) &listener));
+        IFOK(s, natsOptions_Create(&opts));
+        IFOK(s, natsOptions_SetURL(opts, "nats://127.0.0.1:4222"));
+        IFOK(s, natsOptions_SetAllowReconnect(opts, false));
+        IFOK(s, natsConnection_Connect(&nc, opts));
+
+        if (s == NATS_OK)
+        {
+            success = natsConnection_FlushTimeout(nc, 1000);
+
+            // Disable writes on the client side. The server keeps the
+            // connection open, so the read loop does not notice a disconnect.
+            natsConn_Lock(nc);
+            if (iteration == 1)
+            {
+                // Force Flush to allocate a waiter instead of using the cached one.
+                nc->pongs.head = &pending;
+                nc->pongs.tail = &pending;
+            }
+#ifdef _WIN32
+            shutdownRes = shutdown(nc->sockCtx.fd, SD_SEND);
+#else
+            shutdownRes = shutdown(nc->sockCtx.fd, SHUT_WR);
+#endif
+            natsConn_Unlock(nc);
+
+            failure = (iteration == 0)
+                ? natsConnection_FlushTimeout(nc, 1000)
+                : natsConnection_Flush(nc);
+
+            natsConn_Lock(nc);
+            if (iteration == 1)
+            {
+                cleanList = ((nc->pongs.head == &pending)
+                             && (nc->pongs.tail == &pending)
+                             && (pending.next == NULL));
+                nc->pongs.head = NULL;
+                nc->pongs.tail = NULL;
+            }
+            else
+            {
+                cleanList = ((nc->pongs.head == NULL) && (nc->pongs.tail == NULL));
+            }
+            natsConn_Unlock(nc);
+
+            natsConnection_Destroy(nc);
+        }
+        else if (t != NULL)
+        {
+            // Unblock the mock server if the connection could not be established.
+            {
+                struct sockaddr_in addr;
+                natsSock wake = socket(AF_INET, SOCK_STREAM, 0);
+                memset(&addr, 0, sizeof(addr));
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(4222);
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (wake != NATS_SOCK_INVALID)
+                {
+                    connect(wake, (struct sockaddr*) &addr, sizeof(addr));
+                    natsSock_Close(wake);
+                }
+            }
+        }
+
+        if (t != NULL)
+        {
+            natsThread_Join(t);
+            natsThread_Destroy(t);
+        }
+        natsOptions_Destroy(opts);
+        natsSock_Close(listener);
+
+        test("Flush succeeds when the PING is answered: ");
+        testCond((s == NATS_OK) && (success == NATS_OK));
+        test("Flush returns an error when the PING cannot be written: ");
+        testCond((shutdownRes == 0) && (failure != NATS_OK) && (failure != NATS_TIMEOUT));
+        test("Failed Flush leaves the waiter list consistent: ");
+        testCond(cleanList);
+    }
+}
+
 void test_Inbox(void)
 {
     natsStatus  s;

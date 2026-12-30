@@ -2684,7 +2684,7 @@ _flusher(void *arg)
     natsConn_release(nc);
 }
 
-static void
+static natsStatus
 _sendPing(natsConnection *nc, natsPong *pong)
 {
     natsStatus  s     = NATS_OK;
@@ -2719,6 +2719,8 @@ _sendPing(natsConnection *nc, natsPong *pong)
                 nc->pongs.head = pong;
         }
     }
+
+    return s;
 }
 
 static void
@@ -3928,7 +3930,7 @@ _flushTimeout(natsConnection *nc, int64_t timeout)
     if (s == NATS_OK)
     {
         // Send the ping (and add the pong to the list)
-        _sendPing(nc, pong);
+        s = _sendPing(nc, pong);
 
         target = nats_setTargetTime(timeout);
 

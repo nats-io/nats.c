@@ -204,6 +204,10 @@ nats_Base32_Init(void);
 natsStatus
 nats_Base32_DecodeString(const char *src, char *dst, int dstMax, int *dstLen);
 
+// Encodes `src` without padding into an allocated string that the caller frees.
+natsStatus
+nats_Base32_EncodeString(const unsigned char *src, int srcLen, char **pDest);
+
 natsStatus
 nats_Base64RawURL_EncodeString(const unsigned char *src, int srcLen, char **pDest);
 

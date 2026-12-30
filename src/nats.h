@@ -2945,7 +2945,8 @@ nats_ReleaseThreadMemory(void);
  * This is what you get when generating an NKey using NATS tooling.
  *
  * The input is the nonce sent by the server when accepting a connection,
- * signed as described in #natsSignatureHandler.
+ * signed as described in #natsSignatureHandler. To sign anything else, use
+ * #nats_SignWithContext or #natsConnection_SignWithContext.
  *
  * This function signs the input and returns the signature through the
  * output arguments. This call allocates memory necessary to hold
@@ -2956,11 +2957,11 @@ nats_ReleaseThreadMemory(void);
  * If this function is used outside of this context, it is the user responsibility
  * to free the allocated memory when no longer needed.
  *
- * Returns #NATS_ILLEGAL_STATE for a post-quantum seed when the library was
- * built without post-quantum support (that needs TLS and OpenSSL 3.5 or later),
- * or runs with an OpenSSL that does not provide ML-DSA.
+ * Returns #NATS_ILLEGAL_STATE for a post-quantum seed when post-quantum
+ * support is not available (see #nats_SignWithContext).
  *
  * @see natsOptions_SetNKey()
+ * @see nats_SignWithContext()
  *
  * @param encodedSeed the string encoded private key, also known as seed.
  * @param input the nonce to be signed.
@@ -2972,6 +2973,54 @@ nats_Sign(const char    *encodedSeed,
           const char    *input,
           unsigned char **signature,
           int           *signatureLength);
+
+/** \brief Signs bytes under a signature context using the provided private key.
+ *
+ * The key is the encoded string representation of the private key, or seed.
+ *
+ * A post-quantum (ML-DSA) signature is made under the given context, which
+ * may be empty, and verifies only under that context. The context is at most
+ * 255 bytes.
+ *
+ * An Ed25519 key has no context: the context must be empty, and the signature
+ * is the same as from #nats_Sign.
+ *
+ * To sign the server nonce, use #nats_Sign, which picks the context.
+ *
+ * The signature is 64 bytes for Ed25519, and 2420, 3309 or 4627 bytes for
+ * ML-DSA-44, -65 or -87. ML-DSA signing is randomized: signing the same input
+ * twice gives two different signatures, both valid.
+ *
+ * Returns:
+ * - #NATS_INVALID_ARG for an empty seed, a negative length, a context over
+ *   255 bytes, or a non-empty context with an Ed25519 key;
+ * - #NATS_ERR for an invalid seed, or a curve (`SX...`) seed, which cannot sign;
+ * - #NATS_ILLEGAL_STATE for a post-quantum seed when the library was built
+ *   without post-quantum support (that needs TLS and OpenSSL 3.5 or later), or
+ *   runs with an OpenSSL that does not provide ML-DSA.
+ *
+ * \note The user is responsible for freeing the memory allocated for the signature.
+ * On error, `signature` is left unchanged.
+ *
+ * @see nats_Sign()
+ * @see natsConnection_SignWithContext()
+ *
+ * @param encodedSeed the string encoded private key, also known as seed.
+ * @param context the signature context; may be `NULL` if `contextLen` is 0.
+ * @param contextLen the length of the context.
+ * @param input the bytes to sign; may be `NULL` if `inputLen` is 0.
+ * @param inputLen the length of the input; 0 signs an empty input.
+ * @param signature the memory location of allocated memory containing the signature.
+ * @param signatureLength the size of the allocated signature.
+ */
+NATS_EXTERN natsStatus
+nats_SignWithContext(const char             *encodedSeed,
+                     const unsigned char    *context,
+                     int                    contextLen,
+                     const unsigned char    *input,
+                     int                    inputLen,
+                     unsigned char          **signature,
+                     int                    *signatureLength);
 
 /** \brief Tear down the library.
  *
@@ -5922,7 +5971,8 @@ natsConnection_DrainTimeout(natsConnection *nc, int64_t timeout);
  *
  * If `messageLen` is 0, `message` is signed as a NUL-terminated string.
  *
- * \note Works only with Ed25519 keys: a post-quantum signature does not fit in
+ * \note Works only with Ed25519 keys. For post-quantum keys, use
+ * #natsConnection_SignWithContext: a post-quantum signature does not fit in
  * 64 bytes, so this returns #NATS_INSUFFICIENT_BUFFER, or #NATS_ILLEGAL_STATE
  * when post-quantum support is not available, and leaves `sig` unchanged.
  *
@@ -5935,6 +5985,32 @@ NATS_EXTERN natsStatus
 natsConnection_Sign(natsConnection *nc,
                     const unsigned char *message, int messageLen,
                     unsigned char sig[64]);
+
+/** \brief Signs any 'message' under a signature context using the connection's user credentials.
+ *
+ * Same as #nats_SignWithContext, with the private key of the user credentials
+ * set by #natsOptions_SetUserCredentialsFromFiles,
+ * #natsOptions_SetUserCredentialsFromMemory or #natsOptions_SetNKeyFromSeed;
+ * without them, this returns #NATS_ERR.
+ *
+ * Unlike #natsConnection_Sign, a `messageLen` of 0 signs an empty message.
+ *
+ * \note The user is responsible for freeing the memory allocated for the signature.
+ * On error, `sig` is left unchanged.
+ *
+ * @param nc the pointer to the #natsConnection object.
+ * @param context the signature context; may be `NULL` if `contextLen` is 0.
+ * @param contextLen the length of the context.
+ * @param message the byte array to sign; may be `NULL` if `messageLen` is 0.
+ * @param messageLen the length of the given byte array.
+ * @param sig the memory location of allocated memory containing the signature.
+ * @param sigLen the size of the allocated signature.
+ */
+NATS_EXTERN natsStatus
+natsConnection_SignWithContext(natsConnection *nc,
+                               const unsigned char *context, int contextLen,
+                               const unsigned char *message, int messageLen,
+                               unsigned char **sig, int *sigLen);
 
 /** \brief Returns the client's IP address as reported by the server.
  *

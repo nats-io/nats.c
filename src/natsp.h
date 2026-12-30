@@ -93,6 +93,7 @@ nats_sslErrReasonString(void)
 #define PERMISSIONS_ERR             "Permissions Violation"
 #define AUTHORIZATION_ERR           "Authorization Violation"
 #define AUTHENTICATION_EXPIRED_ERR  "User Authentication Expired"
+#define MAX_CONTROL_LINE_ERR        "Maximum Control Line Exceeded"
 
 #define _CRLF_LEN_          (2)
 #define _SPC_LEN_           (1)

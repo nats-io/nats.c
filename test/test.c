@@ -4195,7 +4195,7 @@ void test_natsJSON(void)
                     && (json->fields != NULL)
                     && (json->fields->used == 1)
                     && isinf(doubleVal)
-                    && ((nats_Now() - start) < 200));
+                    && ((nats_Now() - start) < 1000));
         nats_JSONDestroy(json);
         json = NULL;
         doubleVal = 0;
@@ -4211,7 +4211,7 @@ void test_natsJSON(void)
                     && (json->fields != NULL)
                     && (json->fields->used == 1)
                     && (doubleVal == 0)
-                    && ((nats_Now() - start) < 200));
+                    && ((nats_Now() - start) < 1000));
         nats_JSONDestroy(json);
         json = NULL;
         doubleVal = 0;

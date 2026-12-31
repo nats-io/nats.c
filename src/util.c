@@ -613,8 +613,15 @@ _jsonGetNum(char **ptr, nats_JSONField *field)
         if ((*p == '-') || (*p == '+'))
             p++;
 
+        // A huge exponent only needs enough digits to overflow or underflow.
+        // Keep reading the rest so the number stays valid JSON, but do not
+        // let the later multiply loop run once per exponent unit.
         while (isdigit((unsigned char) *p))
-            eVal = eVal * 10 + (*p++ - '0');
+        {
+            if (eVal < 10000)
+                eVal = eVal * 10 + (*p - '0');
+            p++;
+        }
 
         if (expIsNegative)
         {

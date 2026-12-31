@@ -14,6 +14,7 @@
 #include "test.h"
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -4232,6 +4233,38 @@ void test_natsJSON(void)
     nats_JSONDestroy(json);
     json = NULL;
     doubleVal = 0;
+
+    test("Single field, huge positive exponent: ");
+    {
+        int64_t start = nats_Now();
+        s = nats_JSONParse(&json, "{\"test\":1e1000000000}", -1);
+        IFOK(s, nats_JSONGetDouble(json, "test", &doubleVal));
+        testCond((s == NATS_OK)
+                    && (json != NULL)
+                    && (json->fields != NULL)
+                    && (json->fields->used == 1)
+                    && isinf(doubleVal)
+                    && ((nats_Now() - start) < 1000));
+        nats_JSONDestroy(json);
+        json = NULL;
+        doubleVal = 0;
+    }
+
+    test("Single field, huge negative exponent: ");
+    {
+        int64_t start = nats_Now();
+        s = nats_JSONParse(&json, "{\"test\":1e-1000000000}", -1);
+        IFOK(s, nats_JSONGetDouble(json, "test", &doubleVal));
+        testCond((s == NATS_OK)
+                    && (json != NULL)
+                    && (json->fields != NULL)
+                    && (json->fields->used == 1)
+                    && (doubleVal == 0)
+                    && ((nats_Now() - start) < 1000));
+        nats_JSONDestroy(json);
+        json = NULL;
+        doubleVal = 0;
+    }
 
     test("Single field, bool: ");
     s = nats_JSONParse(&json, "{\"test\":true}", -1);

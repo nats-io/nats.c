@@ -956,49 +956,83 @@ _processExpectedInfo(natsConnection *nc)
 }
 
 static char*
-_escape(char *origin)
+_jsonEscape(const char *origin)
 {
-    char    escChar[] = {'\a', '\b', '\f', '\n', '\r', '\t', '\v', '\\'};
-    char    escRepl[] = {'a', 'b', 'f', 'n', 'r', 't', 'v', '\\'};
-    int     l         = (int) strlen(origin);
-    int     ec        = 0;
-    char    *dest     = NULL;
-    char    *ptr      = NULL;
-    int i;
-    int j;
+    static const char   hex[] = "0123456789abcdef";
+    size_t              l     = strlen(origin);
+    size_t              el    = 0;
+    char                *dest = NULL;
+    char                *ptr  = NULL;
+    size_t              i;
 
     for (i=0; i<l; i++)
     {
-        for (j=0; j<8; j++)
-        {
-            if (origin[i] == escChar[j])
-            {
-                ec++;
-                break;
-            }
-        }
-    }
-    if (ec == 0)
-        return origin;
+        unsigned char c = (unsigned char) origin[i];
 
-    dest = NATS_MALLOC(l + ec + 1);
+        if ((c == '"') || (c == '\\') || (c == '\b') || (c == '\f')
+            || (c == '\n') || (c == '\r') || (c == '\t'))
+        {
+            el += 2;
+        }
+        else if (c < 0x20)
+            el += 6;
+        else
+            el += 1;
+    }
+
+    dest = NATS_MALLOC(el + 1);
     if (dest == NULL)
         return NULL;
 
     ptr = dest;
     for (i=0; i<l; i++)
     {
-        for (j=0; j<8 ;j++)
+        unsigned char c = (unsigned char) origin[i];
+
+        switch (c)
         {
-            if (origin[i] == escChar[j])
-            {
+            case '"':
                 *ptr++ = '\\';
-                *ptr++ = escRepl[j];
-                 break;
-            }
+                *ptr++ = '"';
+                break;
+            case '\\':
+                *ptr++ = '\\';
+                *ptr++ = '\\';
+                break;
+            case '\b':
+                *ptr++ = '\\';
+                *ptr++ = 'b';
+                break;
+            case '\f':
+                *ptr++ = '\\';
+                *ptr++ = 'f';
+                break;
+            case '\n':
+                *ptr++ = '\\';
+                *ptr++ = 'n';
+                break;
+            case '\r':
+                *ptr++ = '\\';
+                *ptr++ = 'r';
+                break;
+            case '\t':
+                *ptr++ = '\\';
+                *ptr++ = 't';
+                break;
+            default:
+                if (c < 0x20)
+                {
+                    *ptr++ = '\\';
+                    *ptr++ = 'u';
+                    *ptr++ = '0';
+                    *ptr++ = '0';
+                    *ptr++ = hex[(c >> 4) & 0x0f];
+                    *ptr++ = hex[c & 0x0f];
+                }
+                else
+                    *ptr++ = (char) c;
+                break;
         }
-        if(j == 8 )
-            *ptr++ = origin[i];
     }
     *ptr = '\0';
     return dest;
@@ -1013,9 +1047,13 @@ _connectProto(natsConnection *nc, char **proto, bool *pqSig)
     const char  *user = NULL;
     const char  *pwd  = NULL;
     const char  *name = NULL;
-    char        *sig  = NULL;
-    char        *ujwt = NULL;
-    char        *nkey = NULL;
+    char        *sig   = NULL;
+    char        *ujwt  = NULL;
+    char        *nkey  = NULL;
+    char        *euser = NULL;
+    char        *epwd = NULL;
+    char        *etoken = NULL;
+    char        *ename = NULL;
     int         res;
     unsigned char   *sigRaw    = NULL;
     int             sigRawLen  = 0;
@@ -1086,12 +1124,12 @@ _connectProto(natsConnection *nc, char **proto, bool *pqSig)
 
         if ((s == NATS_OK) && (ujwt != NULL))
         {
-            char *tmp = _escape(ujwt);
+            char *tmp = _jsonEscape(ujwt);
             if (tmp == NULL)
             {
                 s = nats_setDefaultError(NATS_NO_MEMORY);
             }
-            else if (tmp != ujwt)
+            else
             {
                 NATS_FREE(ujwt);
                 ujwt = tmp;
@@ -1142,6 +1180,18 @@ _connectProto(natsConnection *nc, char **proto, bool *pqSig)
 
     if (s == NATS_OK)
     {
+        if ((user != NULL) && ((euser = _jsonEscape(user)) == NULL))
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        if ((s == NATS_OK) && (pwd != NULL) && ((epwd = _jsonEscape(pwd)) == NULL))
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        if ((s == NATS_OK) && (token != NULL) && ((etoken = _jsonEscape(token)) == NULL))
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+        if ((s == NATS_OK) && (name != NULL) && ((ename = _jsonEscape(name)) == NULL))
+            s = nats_setDefaultError(NATS_NO_MEMORY);
+    }
+
+    if (s == NATS_OK)
+    {
         // If our server does not support headers then we can't do them or no responders.
         const char *hdrs = nats_GetBoolStr(nc->info.headers);
         const char *noResponders = nats_GetBoolStr(nc->info.headers && !nc->opts->disableNoResponders);
@@ -1161,17 +1211,17 @@ _connectProto(natsConnection *nc, char **proto, bool *pqSig)
                             (sig != NULL ? "\"sig\":\"" : ""),
                             (sig != NULL ? sig : ""),
                             (sig != NULL ? "\"," : ""),
-                            (user != NULL ? "\"user\":\"" : ""),
-                            (user != NULL ? user : ""),
-                            (user != NULL ? "\"," : ""),
-                            (pwd != NULL ? "\"pass\":\"" : ""),
-                            (pwd != NULL ? pwd : ""),
-                            (pwd != NULL ? "\"," : ""),
-                            (token != NULL ? "\"auth_token\":\"" :""),
-                            (token != NULL ? token : ""),
-                            (token != NULL ? "\"," : ""),
+                            (euser != NULL ? "\"user\":\"" : ""),
+                            (euser != NULL ? euser : ""),
+                            (euser != NULL ? "\"," : ""),
+                            (epwd != NULL ? "\"pass\":\"" : ""),
+                            (epwd != NULL ? epwd : ""),
+                            (epwd != NULL ? "\"," : ""),
+                            (etoken != NULL ? "\"auth_token\":\"" :""),
+                            (etoken != NULL ? etoken : ""),
+                            (etoken != NULL ? "\"," : ""),
                             nats_GetBoolStr(_tlsWanted(nc)),
-                            (name != NULL ? name : ""),
+                            (ename != NULL ? ename : ""),
                             CString, NATS_VERSION_STRING,
                             CLIENT_PROTO_INFO,
                             nats_GetBoolStr(!opts->noEcho),
@@ -1183,6 +1233,10 @@ _connectProto(natsConnection *nc, char **proto, bool *pqSig)
     }
 
     NATS_FREE(ujwt);
+    NATS_FREE(euser);
+    NATS_FREE(epwd);
+    NATS_FREE(etoken);
+    NATS_FREE(ename);
     NATS_FREE(sigRaw);
     NATS_FREE(sig);
 

@@ -3106,14 +3106,7 @@ natsConn_processMsg(natsConnection *nc, char *buf, int bufLen)
     if (jsi && !jsi->pull)
     {
         ctrlMsg = natsMsg_isJSCtrl(msg, &jct);
-        if (ctrlMsg && jct == jsCtrlHeartbeat)
-        {
-            // Check if the heartbeat has a "Consumer Stalled" header, if
-            // so, the value is the FC reply to send a nil message to.
-            // We will send it at the end of this function.
-            natsMsgHeader_Get(msg, jsConsumerStalledHdr, &fcReply);
-        }
-        else if (!ctrlMsg && jsi->ordered)
+        if (!ctrlMsg && jsi->ordered)
         {
             bool replaced = false;
 
@@ -3153,8 +3146,27 @@ natsConn_processMsg(natsConnection *nc, char *buf, int bufLen)
     }
     else if ((jct == jsCtrlHeartbeat) && (msg->reply == NULL))
     {
+        const char *stalled = NULL;
+
         // Handle control heartbeat messages.
         s = jsSub_processSequenceMismatch(sub, msg, &sm);
+
+        // If the heartbeat has a "Consumer Stalled" header, its value is the
+        // FC reply subject the server is waiting on. Follow the same rule as
+        // a FC request: reply now only if the app has caught up, otherwise
+        // schedule it for the delivery path (preserving any already-scheduled
+        // threshold for the same subject). Skip if an ordered consumer reset
+        // replaced this subscription's SID.
+        if ((s == NATS_OK)
+            && (sub->sid == sid)
+            && (natsMsgHeader_Get(msg, jsConsumerStalledHdr, &stalled) == NATS_OK)
+            && (stalled != NULL) && (stalled[0] != '\0'))
+        {
+            if (sub->delivered >= jsi->fciseq)
+                fcReply = stalled;
+            else if ((jsi->fcReply == NULL) || (strcmp(jsi->fcReply, stalled) != 0))
+                s = jsSub_scheduleFlowControlResponse(jsi, stalled);
+        }
     }
     else if ((jct == jsCtrlFlowControl) && (msg->reply != NULL))
     {

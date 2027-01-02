@@ -32915,6 +32915,202 @@ void test_JetStreamSubscribeFlowControl(void)
     remove(confFile);
 }
 
+static natsStatus
+_injectJsCtrlMsg(natsConnection *nc, const char *subj, const char *reply, const char *hdrs)
+{
+    natsStatus s    = NATS_OK;
+    natsBuffer *buf = NULL;
+    int        hlen = (int) strlen(hdrs);
+    char       lenBuf[64];
+
+    s = natsBuf_Create(&buf, 256);
+    IFOK(s, natsBuf_Append(buf, "HPUB ", -1));
+    IFOK(s, natsBuf_Append(buf, subj, -1));
+    if ((s == NATS_OK) && (reply != NULL))
+    {
+        s = natsBuf_Append(buf, " ", 1);
+        IFOK(s, natsBuf_Append(buf, reply, -1));
+    }
+    snprintf(lenBuf, sizeof(lenBuf), " %d %d\r\n", hlen, hlen);
+    IFOK(s, natsBuf_Append(buf, lenBuf, -1));
+    IFOK(s, natsBuf_Append(buf, hdrs, hlen));
+    IFOK(s, natsBuf_Append(buf, "\r\n", 2));
+    if (s == NATS_OK)
+    {
+        natsConn_Lock(nc);
+        s = natsConn_bufferWrite(nc, natsBuf_Data(buf), natsBuf_Len(buf));
+        IFOK(s, natsConn_flushOrKickFlusher(nc));
+        natsConn_Unlock(nc);
+    }
+    natsBuf_Destroy(buf);
+    return s;
+}
+
+static natsStatus
+_waitForSubPending(natsSubscription *sub, int expected)
+{
+    natsStatus s = NATS_OK;
+    int        i;
+
+    for (i = 0; i < 200; i++)
+    {
+        int pending = 0;
+
+        s = natsSubscription_GetPending(sub, &pending, NULL);
+        if (s != NATS_OK)
+            return s;
+        if (pending >= expected)
+            return NATS_OK;
+        nats_Sleep(10);
+    }
+    return NATS_TIMEOUT;
+}
+
+void test_JetStreamStalledHeartbeatFlowControl(void)
+{
+    natsStatus          s;
+    natsSubscription    *sub  = NULL;
+    natsSubscription    *nsub = NULL;
+    natsMsg             *msg  = NULL;
+    jsStreamConfig      sc;
+    jsSubOptions        so;
+    jsErrCode           jerr  = 0;
+    const char          *subj = NULL;
+    int                 i;
+
+    JS_SETUP(2, 3, 3);
+
+    test("Create stream: ");
+    jsStreamConfig_Init(&sc);
+    sc.Name = "TEST_STALLED_FC";
+    sc.Subjects = (const char*[]){"stalled.>"};
+    sc.SubjectsLen = 1;
+    s = js_AddStream(NULL, js, &sc, NULL, &jerr);
+    testCond((s == NATS_OK) && (jerr == 0));
+
+    test("Subscribe to FC reply subject: ");
+    s = natsConnection_SubscribeSync(&nsub, nc, "fc.test.>");
+    testCond((s == NATS_OK) && (nsub != NULL));
+
+    test("Create sync push sub with FC and HB: ");
+    jsSubOptions_Init(&so);
+    so.Config.FlowControl = true;
+    so.Config.Heartbeat = NATS_SECONDS_TO_NANOS(5);
+    so.Config.AckPolicy = js_AckNone;
+    so.ManualAck = true;
+    s = js_SubscribeSync(&sub, js, "stalled.1", NULL, &so, &jerr);
+    testCond((s == NATS_OK) && (sub != NULL) && (jerr == 0));
+
+    test("Publish 2 messages and wait until buffered: ");
+    for (i = 0; (s == NATS_OK) && (i < 2); i++)
+        s = js_Publish(NULL, js, "stalled.1", "hi", 2, NULL, &jerr);
+    IFOK(s, _waitForSubPending(sub, 2));
+    testCond(s == NATS_OK);
+
+    natsSub_Lock(sub);
+    subj = sub->subject;
+    natsSub_Unlock(sub);
+
+    // Case 1: FC request arrives at fciseq=2, then a 3rd message arrives, then a
+    // stalled heartbeat arrives with the SAME FC reply subject. The client must
+    // NOT answer immediately, and must preserve the original fcDelivered=2 threshold.
+    test("Inject FC request at msg 2, publish msg 3, inject stalled HB: ");
+    s = _injectJsCtrlMsg(nc, subj, "fc.test.case1",
+                         "NATS/1.0 100 FlowControl Request\r\n\r\n");
+    IFOK(s, js_Publish(NULL, js, "stalled.1", "hi", 2, NULL, &jerr));
+    IFOK(s, _waitForSubPending(sub, 3));
+    IFOK(s, _injectJsCtrlMsg(nc, subj, NULL,
+                             "NATS/1.0 100 Idle Heartbeat\r\n"
+                             "Nats-Last-Consumer: 3\r\n"
+                             "Nats-Last-Stream: 3\r\n"
+                             "Nats-Consumer-Stalled: fc.test.case1\r\n\r\n"));
+    IFOK(s, natsConnection_Flush(nc));
+    testCond(s == NATS_OK);
+
+    test("No premature FC reply while app has consumed 0 msgs: ");
+    s = natsSubscription_NextMsg(&msg, nsub, 200);
+    testCond(s == NATS_TIMEOUT);
+
+    test("Consume msg 1: ");
+    s = natsSubscription_NextMsg(&msg, sub, 1000);
+    testCond(s == NATS_OK);
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    test("Still no FC reply after consuming msg 1: ");
+    s = natsSubscription_NextMsg(&msg, nsub, 200);
+    testCond(s == NATS_TIMEOUT);
+
+    test("Consume msg 2: ");
+    s = natsSubscription_NextMsg(&msg, sub, 1000);
+    testCond(s == NATS_OK);
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    test("FC reply sent after msg 2 (original threshold preserved): ");
+    s = natsSubscription_NextMsg(&msg, nsub, 1000);
+    testCond((s == NATS_OK) && (strcmp(natsMsg_GetSubject(msg), "fc.test.case1") == 0));
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    // Case 2: Lost FC request (no FC request received, msg 3 still buffered).
+    // Stalled HB schedules reply for fciseq=3 rather than replying immediately.
+    test("Inject stalled HB with msg 3 still buffered (lost FC request): ");
+    s = _injectJsCtrlMsg(nc, subj, NULL,
+                         "NATS/1.0 100 Idle Heartbeat\r\n"
+                         "Nats-Last-Consumer: 3\r\n"
+                         "Nats-Last-Stream: 3\r\n"
+                         "Nats-Consumer-Stalled: fc.test.case2\r\n\r\n");
+    IFOK(s, natsConnection_Flush(nc));
+    testCond(s == NATS_OK);
+
+    test("No premature FC reply before msg 3 is consumed: ");
+    s = natsSubscription_NextMsg(&msg, nsub, 200);
+    testCond(s == NATS_TIMEOUT);
+
+    test("Consume msg 3: ");
+    s = natsSubscription_NextMsg(&msg, sub, 1000);
+    testCond(s == NATS_OK);
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    test("Scheduled stalled FC reply sent after msg 3: ");
+    s = natsSubscription_NextMsg(&msg, nsub, 1000);
+    testCond((s == NATS_OK) && (strcmp(natsMsg_GetSubject(msg), "fc.test.case2") == 0));
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    // Case 3: App is now caught up (delivered == fciseq == 3). Stalled HB replies immediately.
+    test("Stalled HB replies immediately once app is caught up: ");
+    s = _injectJsCtrlMsg(nc, subj, NULL,
+                         "NATS/1.0 100 Idle Heartbeat\r\n"
+                         "Nats-Last-Consumer: 3\r\n"
+                         "Nats-Last-Stream: 3\r\n"
+                         "Nats-Consumer-Stalled: fc.test.case3\r\n\r\n");
+    IFOK(s, natsSubscription_NextMsg(&msg, nsub, 1000));
+    testCond((s == NATS_OK) && (strcmp(natsMsg_GetSubject(msg), "fc.test.case3") == 0));
+    natsMsg_Destroy(msg);
+    msg = NULL;
+
+    // Case 4: Empty Nats-Consumer-Stalled header does not publish or error.
+    test("Empty stalled header ignored without extra FC reply: ");
+    s = _injectJsCtrlMsg(nc, subj, NULL,
+                         "NATS/1.0 100 Idle Heartbeat\r\n"
+                         "Nats-Last-Consumer: 3\r\n"
+                         "Nats-Last-Stream: 3\r\n"
+                         "Nats-Consumer-Stalled: \r\n\r\n");
+    IFOK(s, natsConnection_Flush(nc));
+    testCond(s == NATS_OK);
+
+    test("No duplicate or spurious FC reply: ");
+    s = natsSubscription_NextMsg(&msg, nsub, 200);
+    testCond(s == NATS_TIMEOUT);
+
+    natsSubscription_Destroy(sub);
+    natsSubscription_Destroy(nsub);
+    JS_TEARDOWN;
+}
+
 static void
 _jsPubThread(void *closure)
 {
